@@ -54,12 +54,20 @@ CloumiInfer/
 │   ├── sampling.py          # 唯一采样实现（PAD/UNK/SOS 屏蔽 + min-p + rep + 首标点 + min_gen）
 │   ├── engine.py            # InferenceEngine / Session / GenerationResult / bench
 │   ├── registry.py          # load_model / load_vocab（.pt 或自描述目录）
-│   ├── cli.py               # 待做
-│   ├── server/              # 待做（app.py + static/index.html）
-│   ├── export/              # 待做（量化 + C header）
-│   └── backend_c/           # 待做（新版内核 + deploy 校验）
-├── tests/test_parity.py     # 已通过：增量 vs 全量、采样器行为
+│   ├── convert.py           # .pt <-> 自描述目录互转
+│   ├── export.py            # 量化 + 生成 helix_model_data.h
+│   ├── cli.py               # chat / generate / bench / serve / convert / export-c / deploy
+│   ├── server/
+│   │   ├── app.py           # OpenAI 兼容 + SSE + 并发闸门
+│   │   ├── rag_flow.py      # 检索增强 + 事实校验（ground_answer）
+│   │   └── static/index.html# Web 调试台
+│   └── backend_c/
+│       ├── helix_inference.h# 新版内核（1.1.0，源自 Cloumi-Text-Helix 部署副本）
+│       ├── MANIFEST.json    # 上游/本地 sha256 与版本
+│       └── deploy.py        # 冲突检测 + 校验 + 备份
+├── tests/                   # test_parity / test_cli / test_server / test_convert / test_export
 ├── REMIND.md
+├── README.md
 └── pyproject.toml
 ```
 
@@ -92,16 +100,27 @@ loaded = load_model(path, vocab_path=None, device="cpu")# -> LoadedModel(model, 
 6. **服务层 `LOCK` 包住整段生成**：并发请求串行。新框架需显式写清并发语义（队列/拒绝）。
 7. **Windows + ROCm 环境**：Nucleus 文档记录的运行方式是
    `/opt/rocm-env/bin/python`（WSL），Windows 侧无 GPU。
+8. **`HelixLM` 没有 `vocab_size` 属性**：Nucleus 的 `train.py` / `serve*.py` 都用
+   `getattr(model, "vocab_size", 2200)` 兜底，实际词表 5655 时会把 prompt 中
+   id ≥ 2200 的 token **静默丢弃**（真实 ckpt 上会导致同一 prompt 生成质量骤降）。
+   本框架从 `out_head.out_features` / `ModelConfig` 取真实大小。上游值得修。
+9. **特殊 token 防御必须放行 EOS**：`tok < 4` 的统一重采样会把 EOS 也改写掉，
+   模型想停却停不下来（真实 ckpt 对拍 4/15 用例输出了本该终止的回答）。
+   现在只对 PAD/UNK/SOS/越界重采样，EOS 直接退出，并有回归测试
+   `test_engine_stops_at_eos`。
+10. **Nucleus 的 `tok < 4 → continue` 是死循环**：`generate_incremental` 遇到 UNK/SOS
+    时既不推进 logits 也不退出，直到 `max_gen` 耗尽。本框架改为屏蔽后重采样
+   （`test_engine_resamples_unk`），这是**有意差异**。
 
 ## 6. 阶段计划
 
-- [ ] P0 骨架：git 仓库、pyproject、目录、`ModelConfig`
-- [ ] P1 Python 内核：复制模型定义 + `engine.py`（cache 契约）+ `sampling.py`
-- [ ] P2 对拍：全量 vs 增量逐 token 一致；对 Nucleus 原实现逐 token 一致
-- [ ] P3 CLI：`chat / generate / bench`
-- [ ] P4 服务：OpenAI 兼容 + SSE + Web 调试台 + 并发语义
-- [ ] P5 权重：`.pt` 加载 + `convert` 自描述格式
-- [ ] P6 C 后端：新版内核入库 + 导出 + deploy 校验
+- [x] P0 骨架：git 仓库、pyproject、目录、`ModelConfig`
+- [x] P1 Python 内核：复制模型定义 + `engine.py`（cache 契约）+ `sampling.py`
+- [x] P2 对拍：全量 vs 增量逐 token 一致；对 Nucleus 原实现逐 token 一致
+- [x] P3 CLI：`chat / generate / bench`
+- [x] P4 服务：OpenAI 兼容 + SSE + Web 调试台 + 并发语义
+- [x] P5 权重：`.pt` 加载 + `convert` 自描述格式
+- [x] P6 C 后端：新版内核入库 + 导出 + deploy 校验
 - [ ] P7 文档与发布：README、benchmark 数据、`0.1.0`
 
 ## 7. 对拍门槛（验收标准）
@@ -111,6 +130,19 @@ loaded = load_model(path, vocab_path=None, device="cpu")# -> LoadedModel(model, 
 - 增量解码 vs 全量前向：logits max|Δ| < 1e-4（fp32 CPU）；
 - C 内核：与 Python argmax 一致率 100%（沿用 golden 用例）。
 
+### 实测结果（2026-11-20，Windows CPU）
+
+3 个真实 ckpt（`checkpoints/text_model.pt`、`nucleus_helix_teacher.pt`、
+`text_model_v2.pt`）× 5 个 prompt，共 15 例：
+
+| 结果 | 数量 | 说明 |
+|---|---|---|
+| 逐 token 完全一致 | 13 | 其中最长 24 token 全等 |
+| 不一致 | 2 | `nucleus_helix_teacher.pt` 的「写一个函数」「1+1等于几」：Nucleus 在第 15 步起遇到 UNK，`tok<4 → continue` 原地空转；本框架屏蔽 UNK 后继续生成 |
+
+对拍时 Nucleus 侧需显式传 `vocab_size = out_head.out_features`，否则其
+`getattr(model,"vocab_size",2200)` 会误过滤 prompt（见第 5 节第 8 条）。
+
 ## 8. 运行环境
 
 ```powershell
@@ -119,16 +151,22 @@ python -m pip install -e .[server]
 python -m cloumi_infer.cli chat --ckpt run/model.pt
 ```
 
+本机实测环境：Python 3.8.10 + torch 2.4.1+cpu + **numpy 1.24.4**（已修复此前的
+numpy 初始化失败）+ pytest 8.3.5 + fastapi/uvicorn/httpx。
+
 ## 9. 进度记录
 
 - 2026-11-20：完成需求对齐，创建独立仓库与交接文档。
 - 2026-11-20：P0/P1/P2 完成 —— 模型定义自包含迁移（零 import 修改，因原文件全用相对导入）、
   `ModelConfig` / `sampling` / `engine` / `registry` 落地；`tests/test_parity.py` 全部通过
   （增量 vs 全量 max|Δ| < 1e-5）；提交 `66f55a3`。
-  - 本机环境：Windows Python 3.8.10 + torch 2.4.1+cpu，**numpy 已损坏**（torch 报
-    `Failed to initialize NumPy`），涉及 numpy 的导出/量化功能需修复环境或改用 WSL 的
-    `/opt/rocm-env/bin/python`。
-  - 已装 pytest 8.3.5。
-  - 有意与 Nucleus 不同的点：采样器统一屏蔽 PAD/UNK/SOS（Nucleus 靠外层重试兜底）；
-    EOS 仅在 `min_gen` 内屏蔽。
-- 下一步：P3 CLI → P4 server（OpenAI+SSE+调试台）→ P5 convert → P6 C 后端。
+- 2026-11-20：P3 CLI / P4 server / P5 convert / P6 C 后端 完成并各自提交：
+  - CLI 7 个子命令；`generate` 支持 jsonl/txt 批量与 `--seed` 复现。
+  - 服务：单把全局锁串行 + `BoundedSemaphore(max_queue+1)`，超限 429；
+    流式断开用 `threading.Event` 取消 worker；有 RAG 资料时缓冲后做事实校验再分块推送。
+  - 权重：`.pt <-> 自描述目录`（`config.json` + `model.pt/safetensors` + `tokenizer.json`）。
+  - C：内核 1.1.0（sha256 `19dfa9db…8687`）入 `backend_c/`，`MANIFEST.json` 记录上游/本地哈希；
+    `deploy` 冲突返回 3，目标内核默认保留，需 `--update-kernel` 才覆盖。
+- 2026-11-20：真实 ckpt 对拍（见第 7 节）发现并修复 **EOS 被特殊 token 防御吞掉**的
+  严重缺陷（4/15 用例表现为「该停不停」），补两条引擎级回归测试；全量 22 个测试通过。
+- 下一步：P7 完稿 README、版本 `0.1.0` 发布提交。

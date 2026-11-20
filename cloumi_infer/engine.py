@@ -131,10 +131,13 @@ class InferenceEngine:
         for _ in range(cfg.max_tokens):
             tok = sampler.logits_to_token(logits, gen)
 
-            # 特殊 token 防御：就地屏蔽后重采样，不能只 continue（否则 logits 不变会死循环）
+            # 特殊 token 防御：PAD/UNK/SOS/越界就地屏蔽后重采样，不能只 continue
+            # （否则 logits 不变会死循环）。EOS 是合法终止符，必须直接放行，
+            # 否则模型每一处想停的推断都会被改写成继续生成。
             retry = 0
-            while tok < 4 or tok >= self.vocab_size:
-                logits[tok] = -float("inf")
+            while tok != EOS and (tok < 4 or tok >= self.vocab_size):
+                if 0 <= tok < logits.numel():
+                    logits[tok] = -float("inf")
                 tok = sampler.logits_to_token(logits, gen)
                 retry += 1
                 if retry >= 8:
