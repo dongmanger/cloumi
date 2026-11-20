@@ -1,0 +1,257 @@
+"""命令行入口：chat / generate / bench / serve / convert / export-c。
+
+用法：
+    cloumi-infer chat --ckpt run/model.pt
+    cloumi-infer generate --ckpt run/model.pt --prompt "你好" --stream
+    cloumi-infer generate --ckpt run/model.pt --input prompts.jsonl --output out.jsonl
+    cloumi-infer bench  --ckpt run/model.pt
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from typing import Optional
+
+from . import __version__
+from .engine import InferenceEngine
+from .registry import LoadedModel, load_model
+from .sampling import SamplingConfig
+
+
+# ---------------------------------------------------------------- 公共参数
+
+def _add_model_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--ckpt", required=True,
+                   help="模型路径：.pt 文件或自描述目录")
+    p.add_argument("--vocab", default=None,
+                   help="词表 .vocab.json（默认在 ckpt 旁同目录查找）")
+    p.add_argument("--device", default="cpu",
+                   help="cpu / cuda / auto（默认 cpu）")
+
+
+def _add_sampling_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--max-tokens", type=int, default=128)
+    p.add_argument("--temperature", type=float, default=0.6,
+                   help="<=0 表示贪心解码")
+    p.add_argument("--top-k", type=int, default=0, help="0 = 关闭")
+    p.add_argument("--min-p", type=float, default=0.05, help="0 = 关闭")
+    p.add_argument("--rep-penalty", type=float, default=1.5, help="1.0 = 关闭")
+    p.add_argument("--min-gen", type=int, default=0,
+                   help="前 N 个 token 禁止 EOS")
+    p.add_argument("--force-prefix", default="",
+                   help="强制前缀（RAG 等分布外输入兜底）")
+    p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--no-ban-punct", action="store_true",
+                   help="允许回答以标点开头")
+
+
+def _sampling_cfg(args) -> SamplingConfig:
+    return SamplingConfig(
+        temperature=args.temperature,
+        top_k=args.top_k,
+        min_p=args.min_p,
+        rep_penalty=args.rep_penalty,
+        ban_leading_punct=not args.no_ban_punct,
+        min_gen=args.min_gen,
+        force_prefix=args.force_prefix,
+        max_tokens=args.max_tokens,
+        seed=args.seed,
+    )
+
+
+def _resolve_device(name: str) -> str:
+    if name != "auto":
+        return name
+    import torch
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def _load(args) -> tuple[LoadedModel, InferenceEngine]:
+    device = _resolve_device(args.device)
+    loaded = load_model(args.ckpt, vocab_path=args.vocab, device=device)
+    n_params = sum(p.numel() for p in loaded.model.parameters())
+    print(f"[cloumi-infer] {os.path.basename(str(loaded.path))} "
+          f"params={n_params:,} vocab={loaded.vocab_size} device={device}",
+          file=sys.stderr, flush=True)
+    eng = InferenceEngine(loaded.model, loaded.vocab, device=device,
+                          vocab_size=loaded.vocab_size)
+    return loaded, eng
+
+
+# ---------------------------------------------------------------- chat
+
+def _cmd_chat(args) -> int:
+    _, eng = _load(args)
+    cfg = _sampling_cfg(args)
+    print("进入对话（/exit 退出，/clear 清屏，/params 查看参数）", flush=True)
+    while True:
+        try:
+            line = input("\n你: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if not line:
+            continue
+        if line in ("/exit", "/quit", "/q"):
+            return 0
+        if line == "/clear":
+            os.system("cls" if os.name == "nt" else "clear")
+            continue
+        if line == "/params":
+            print(json.dumps(cfg.__dict__, ensure_ascii=False, indent=2))
+            continue
+        print("模型: ", end="", flush=True)
+        result = None
+        for piece in eng.generate(line, cfg, stream=True):
+            if isinstance(piece, dict):
+                result = piece["__result__"]
+            else:
+                print(piece, end="", flush=True)
+        print()
+        if result is not None:
+            print(f"[{result.completion_tokens} tok, {result.tokens_per_s} tok/s, "
+                  f"TTFT {result.ttft_ms} ms]", flush=True)
+
+
+# ---------------------------------------------------------------- generate
+
+def _read_prompts(path: str) -> list[dict]:
+    """支持 .jsonl（每行 {"prompt": ...}）与纯文本（每行一个 prompt）。"""
+    items = []
+    with open(path, encoding="utf-8") as f:
+        for lineno, raw in enumerate(f, 1):
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith("{"):
+                obj = json.loads(line)
+                prompt = obj.get("prompt") or obj.get("question") or ""
+                if prompt:
+                    items.append({"prompt": prompt, "meta": obj})
+            else:
+                items.append({"prompt": line, "meta": {"line": lineno}})
+    return items
+
+
+def _cmd_generate(args) -> int:
+    _, eng = _load(args)
+    cfg = _sampling_cfg(args)
+
+    if args.input and not args.prompt:
+        prompts = _read_prompts(args.input)
+        if not prompts:
+            print("输入文件没有有效 prompt", file=sys.stderr)
+            return 2
+        out = open(args.output, "w", encoding="utf-8") if args.output else None
+        t0 = time.perf_counter()
+        try:
+            for i, item in enumerate(prompts, 1):
+                r = eng.generate(item["prompt"], cfg)
+                record = {
+                    "prompt": item["prompt"],
+                    "text": r.text,
+                    "prompt_tokens": r.prompt_tokens,
+                    "completion_tokens": r.completion_tokens,
+                    "ttft_ms": r.ttft_ms,
+                    "total_ms": r.total_ms,
+                    "tokens_per_s": r.tokens_per_s,
+                }
+                if out:
+                    out.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    out.flush()
+                else:
+                    print(json.dumps(record, ensure_ascii=False))
+                print(f"[{i}/{len(prompts)}] {r.completion_tokens} tok "
+                      f"{r.tokens_per_s} tok/s", file=sys.stderr, flush=True)
+        finally:
+            if out:
+                out.close()
+        elapsed = time.perf_counter() - t0
+        print(f"[cloumi-infer] 共 {len(prompts)} 条，耗时 {elapsed:.2f}s",
+              file=sys.stderr)
+        return 0
+
+    prompt = args.prompt or ""
+    if not prompt:
+        print("需要 --prompt 或 --input", file=sys.stderr)
+        return 2
+
+    if args.stream:
+        result = None
+        for piece in eng.generate(prompt, cfg, stream=True):
+            if isinstance(piece, dict):
+                result = piece["__result__"]
+            else:
+                print(piece, end="", flush=True)
+        print()
+        if result is not None and args.stats:
+            print(f"[{result.completion_tokens} tok, {result.tokens_per_s} tok/s, "
+                  f"TTFT {result.ttft_ms} ms, 总 {result.total_ms} ms]",
+                  file=sys.stderr)
+        return 0
+
+    r = eng.generate(prompt, cfg)
+    print(r.text)
+    if args.stats:
+        print(f"[{r.completion_tokens} tok, {r.tokens_per_s} tok/s, "
+              f"TTFT {r.ttft_ms} ms, 总 {r.total_ms} ms]", file=sys.stderr)
+    return 0
+
+
+# ---------------------------------------------------------------- bench
+
+def _cmd_bench(args) -> int:
+    _, eng = _load(args)
+    info = eng.bench(prompt=args.prompt, max_tokens=args.max_tokens,
+                     repeats=args.repeats)
+    print(json.dumps(info, ensure_ascii=False, indent=2))
+    return 0
+
+
+# ---------------------------------------------------------------- 入口
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="cloumi-infer",
+                                 description="Cloumi Helix 独立推理框架")
+    ap.add_argument("--version", action="version", version=__version__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_chat = sub.add_parser("chat", help="交互式对话")
+    _add_model_args(p_chat)
+    _add_sampling_args(p_chat)
+    p_chat.set_defaults(func=_cmd_chat)
+
+    p_gen = sub.add_parser("generate", help="单条或批量生成")
+    _add_model_args(p_gen)
+    _add_sampling_args(p_gen)
+    p_gen.add_argument("--prompt", default=None, help="单条 prompt")
+    p_gen.add_argument("--input", default=None,
+                       help="批量输入（.jsonl 或纯文本，每行一条）")
+    p_gen.add_argument("--output", default=None,
+                       help="批量输出 .jsonl（不填则打印到 stdout）")
+    p_gen.add_argument("--stream", action="store_true", help="流式打印")
+    p_gen.add_argument("--stats", action="store_true", help="打印统计信息")
+    p_gen.set_defaults(func=_cmd_generate)
+
+    p_bench = sub.add_parser("bench", help="性能基准")
+    _add_model_args(p_bench)
+    p_bench.add_argument("--prompt", default="你好")
+    p_bench.add_argument("--max-tokens", type=int, default=64)
+    p_bench.add_argument("--repeats", type=int, default=3)
+    p_bench.set_defaults(func=_cmd_bench)
+
+    return ap
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    return args.func(args) or 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

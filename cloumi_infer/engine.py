@@ -106,6 +106,8 @@ class InferenceEngine:
     def _stream(self, prompt: str, cfg: Optional[SamplingConfig],
                 return_steps: bool) -> Iterator:
         cfg = (cfg or SamplingConfig()).normalized()
+        if cfg.seed is not None:
+            torch.manual_seed(int(cfg.seed))
         sampler = Sampler(cfg, self.vocab, self.vocab_size)
 
         ids = self.encode(prompt)
