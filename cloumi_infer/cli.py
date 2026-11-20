@@ -47,6 +47,21 @@ def _add_sampling_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--no-ban-punct", action="store_true",
                    help="允许回答以标点开头")
+    _add_decode_args(p)
+
+
+def _add_decode_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--decode-mode", default="standard",
+                   choices=("standard", "silent-dash", "early-rise"),
+                   help="解码策略：标准 / SilentDash 投机采样 / EarlyRise 早退")
+    p.add_argument("--gamma", type=int, default=4,
+                   help="SilentDash 每轮草稿 token 数")
+    p.add_argument("--early-threshold", type=float, default=0.9,
+                   help="EarlyRise 早退层置信度阈值")
+    p.add_argument("--draft", default=None,
+                   help="SilentDash 草稿权重（EngramDraft 的 .pt）")
+    p.add_argument("--draft-slots", type=int, default=None,
+                   help="不提供 --draft 时，用该 slot 数构建随机草稿（仅验证通路）")
 
 
 def _sampling_cfg(args) -> SamplingConfig:
@@ -60,6 +75,9 @@ def _sampling_cfg(args) -> SamplingConfig:
         force_prefix=args.force_prefix,
         max_tokens=args.max_tokens,
         seed=args.seed,
+        decode_mode=args.decode_mode,
+        gamma=args.gamma,
+        early_threshold=args.early_threshold,
     )
 
 
@@ -70,6 +88,44 @@ def _resolve_device(name: str) -> str:
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
+def _build_draft(args, vocab_size: int, device: str):
+    """SilentDash 草稿：优先加载独立权重，否则按 --draft-slots 构建随机表。
+
+    注意：Nucleus 训练时 EngramDraft 是临时构建的，不写入 checkpoint，
+    因此普通 ckpt 里没有草稿权重；这里只能加载单独导出的草稿文件。
+    """
+    path = getattr(args, "draft", None)
+    slots = getattr(args, "draft_slots", None)
+    if not path and not slots:
+        return None
+
+    import torch
+
+    from .helix import EngramDraft
+
+    state = None
+    n_slots = int(slots or 2048)
+    if path:
+        payload = torch.load(path, map_location="cpu", weights_only=False)
+        state = payload.get("state_dict", payload) if isinstance(payload, dict) else payload
+        table = state.get("table") if isinstance(state, dict) else None
+        if table is None:
+            raise ValueError(f"草稿权重缺少 table 字段: {path}")
+        n_slots, vs = int(table.shape[0]), int(table.shape[1])
+        if vs != vocab_size:
+            raise ValueError(f"草稿词表 {vs} 与模型 {vocab_size} 不一致: {path}")
+
+    draft = EngramDraft(vocab_size, n_slots=n_slots)
+    if state is not None:
+        draft.load_state_dict(state)
+        print(f"[silent-dash] 草稿已加载 {path}（slots={n_slots}）",
+              file=sys.stderr, flush=True)
+    else:
+        print(f"[silent-dash] 草稿随机初始化（slots={n_slots}，"
+              "仅供通路验证，接受率会很低）", file=sys.stderr, flush=True)
+    return draft.to(device)
+
+
 def _load(args) -> tuple[LoadedModel, InferenceEngine]:
     device = _resolve_device(args.device)
     loaded = load_model(args.ckpt, vocab_path=args.vocab, device=device)
@@ -77,8 +133,9 @@ def _load(args) -> tuple[LoadedModel, InferenceEngine]:
     print(f"[cloumi-infer] {os.path.basename(str(loaded.path))} "
           f"params={n_params:,} vocab={loaded.vocab_size} device={device}",
           file=sys.stderr, flush=True)
+    draft = _build_draft(args, loaded.vocab_size, device)
     eng = InferenceEngine(loaded.model, loaded.vocab, device=device,
-                          vocab_size=loaded.vocab_size)
+                          vocab_size=loaded.vocab_size, draft=draft)
     return loaded, eng
 
 
@@ -159,6 +216,8 @@ def _cmd_generate(args) -> int:
                     "ttft_ms": r.ttft_ms,
                     "total_ms": r.total_ms,
                     "tokens_per_s": r.tokens_per_s,
+                    "decode_mode": r.decode_mode,
+                    "decode_stats": r.decode_stats,
                 }
                 if out:
                     out.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -207,7 +266,8 @@ def _cmd_generate(args) -> int:
 def _cmd_bench(args) -> int:
     _, eng = _load(args)
     info = eng.bench(prompt=args.prompt, max_tokens=args.max_tokens,
-                     repeats=args.repeats)
+                     repeats=args.repeats, decode_mode=args.decode_mode,
+                     gamma=args.gamma, early_threshold=args.early_threshold)
     print(json.dumps(info, ensure_ascii=False, indent=2))
     return 0
 
@@ -234,7 +294,14 @@ def _cmd_serve(args) -> int:
     from .server.rag_flow import RagFlow
 
     specs = [_split_spec(m) for m in args.model]
-    entries = load_entries(specs, _resolve_device(args.device))
+    draft_specs = {}
+    if getattr(args, "draft_model", None):
+        for raw in args.draft_model:
+            name, path = _split_spec(raw)
+            draft_specs[name] = path
+    entries = load_entries(specs, _resolve_device(args.device),
+                           draft_specs=draft_specs,
+                           draft_slots=getattr(args, "draft_slots", None))
 
     rag = None
     kb = (args.knowledge or "").strip()
@@ -343,11 +410,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--prompt", default="你好")
     p_bench.add_argument("--max-tokens", type=int, default=64)
     p_bench.add_argument("--repeats", type=int, default=3)
+    _add_decode_args(p_bench)
     p_bench.set_defaults(func=_cmd_bench)
 
     p_serve = sub.add_parser("serve", help="OpenAI 兼容服务 + Web 调试台")
     p_serve.add_argument("--model", action="append", required=True,
                          help="模型规格 name=path，可重复（服务端按 model 字段路由）")
+    p_serve.add_argument("--draft", dest="draft_model", action="append",
+                         default=None,
+                         help="SilentDash 草稿规格 name=path，与 --model 的 name 对应")
+    p_serve.add_argument("--draft-slots", type=int, default=None,
+                         help="为未提供草稿的模型构建随机草稿（仅验证通路）")
     p_serve.add_argument("--device", default="cpu", help="cpu / cuda / auto")
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8000)
@@ -392,7 +465,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[list[str]] = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
-    return args.func(args) or 0
+    try:
+        return args.func(args) or 0
+    except (FileNotFoundError, ValueError) as e:
+        print(f"[error] {e}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

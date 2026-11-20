@@ -47,17 +47,50 @@ class ModelEntry:
     params: int
 
 
-def load_entries(specs: list, device: str = "cpu") -> dict:
-    """specs: [(name, path)] -> {name: ModelEntry}"""
+def load_entries(specs: list, device: str = "cpu",
+                 draft_specs: Optional[dict] = None,
+                 draft_slots: Optional[int] = None) -> dict:
+    """specs: [(name, path)] -> {name: ModelEntry}
+
+    draft_specs: {name: draft_path}，为指定模型挂 SilentDash 草稿；
+    draft_slots: 无草稿权重时用随机草稿（仅通路验证）。
+    """
     entries = {}
+    draft_specs = draft_specs or {}
     for name, path in specs:
         t0 = time.time()
         loaded = load_model(path, device=device)
         n_params = sum(p.numel() for p in loaded.model.parameters())
+        draft = None
+        draft_path = draft_specs.get(name)
+        if draft_path or draft_slots:
+            import torch
+
+            from ..helix import EngramDraft
+
+            state = None
+            slots = int(draft_slots or 2048)
+            if draft_path:
+                payload = torch.load(draft_path, map_location="cpu", weights_only=False)
+                state = (payload.get("state_dict", payload)
+                         if isinstance(payload, dict) else payload)
+                table = state.get("table") if isinstance(state, dict) else None
+                if table is None:
+                    raise ValueError(f"草稿权重缺少 table 字段: {draft_path}")
+                slots, vs = int(table.shape[0]), int(table.shape[1])
+                if vs != loaded.vocab_size:
+                    raise ValueError(
+                        f"草稿词表 {vs} 与模型 {loaded.vocab_size} 不一致: {draft_path}")
+            draft = EngramDraft(loaded.vocab_size, n_slots=slots)
+            if state is not None:
+                draft.load_state_dict(state)
+            draft = draft.to(device)
+            print(f"[load] {name} 草稿 slots={slots}"
+                  f"{'（随机初始化）' if state is None else ''}", flush=True)
         entries[name] = ModelEntry(
             name=name,
             engine=InferenceEngine(loaded.model, loaded.vocab, device=device,
-                                   vocab_size=loaded.vocab_size),
+                                   vocab_size=loaded.vocab_size, draft=draft),
             ckpt=os.path.basename(str(path)),
             params=n_params,
         )
@@ -109,6 +142,9 @@ def build_cfg(body: dict, has_context: bool = False) -> SamplingConfig:
         force_prefix=str(body.get("force_prefix") or ""),
         max_tokens=max(1, min(max_tokens, 512)),
         seed=body.get("seed"),
+        decode_mode=str(body.get("decode_mode") or "standard"),
+        gamma=int(body.get("gamma") or 4),
+        early_threshold=_num(body, "early_threshold", 0.9),
     )
 
 
@@ -189,6 +225,11 @@ def create_app(entries: dict, gate: Optional[Gate] = None,
         if rag is not None:
             prompt, sentences = rag.prepare(question, body)
         cfg = build_cfg(body, has_context=bool(sentences))
+        if cfg.decode_mode == "silent-dash" and entry.engine.draft is None:
+            raise ValueError("该模型未配置 SilentDash 草稿（serve --draft NAME=PATH）")
+        if cfg.decode_mode == "early-rise" and not getattr(
+                entry.engine.model, "early_exit_set", None):
+            raise ValueError("该模型 checkpoint 不含 EarlyRise 早退头")
         return entry, prompt, sentences, cfg
 
     # ---- 非流式 ----
@@ -222,6 +263,8 @@ def create_app(entries: dict, gate: Optional[Gate] = None,
                 "ttft_ms": r.ttft_ms,
                 "total_ms": r.total_ms,
                 "tokens_per_s": r.tokens_per_s,
+                "decode_mode": r.decode_mode,
+                "decode_stats": r.decode_stats,
                 "steps": r.steps,
                 "context": sentences,
             }

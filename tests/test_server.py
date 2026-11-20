@@ -57,6 +57,17 @@ def test_chat_non_stream(tmp_path):
     assert data["usage"]["total_tokens"] >= 1
     assert "steps" in data["cloumi_debug"]
     assert "tokens_per_s" in data["cloumi_debug"]
+    assert data["cloumi_debug"]["decode_mode"] == "standard"
+
+
+def test_decode_mode_requires_support(tmp_path):
+    c = _client(tmp_path)
+    r = c.post("/v1/chat/completions", json=_body(decode_mode="silent-dash"))
+    assert r.status_code == 400
+    assert "草稿" in r.text
+    r = c.post("/v1/chat/completions", json=_body(decode_mode="early-rise"))
+    assert r.status_code == 400
+    assert "EarlyRise" in r.text
 
 
 def test_chat_stream_matches_non_stream(tmp_path):

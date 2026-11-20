@@ -44,6 +44,10 @@ class SamplingConfig:
     force_prefix: str = ""            # 强制前缀（RAG 等分布外输入兜底）
     max_tokens: int = 128
     seed: Optional[int] = None
+    # ---- 解码附属物（Helix 专属） ----
+    decode_mode: str = "standard"     # standard | silent-dash | early-rise
+    gamma: int = 4                    # silent-dash：每轮草稿 propose 的 token 数
+    early_threshold: float = 0.9      # early-rise：早退层置信度阈值
 
     def normalized(self) -> "SamplingConfig":
         return SamplingConfig(
@@ -56,6 +60,9 @@ class SamplingConfig:
             force_prefix=self.force_prefix or "",
             max_tokens=max(1, int(self.max_tokens)),
             seed=self.seed,
+            decode_mode=self.decode_mode or "standard",
+            gamma=max(1, int(self.gamma)),
+            early_threshold=float(self.early_threshold),
         )
 
 
@@ -70,8 +77,13 @@ class Sampler:
 
     # ------------------------------------------------------------ 核心
 
-    def logits_to_token(self, logits: torch.Tensor, gen: Sequence[int]) -> int:
-        """logits [V] -> 下一个 token id。gen 为已生成的 token（含 force_prefix）。"""
+    def distribution(self, logits: torch.Tensor, gen: Sequence[int]) -> torch.Tensor:
+        """logits [V] -> 归一化概率分布 [V]（已应用全部屏蔽/惩罚/温度/top-k/min-p）。
+
+        投机采样（SilentDash）需要显式的 p/q 分布而非单个 token，故把分布计算
+        抽出来作为唯一实现；logits_to_token 只是它的采样封装。
+        贪心模式（temperature<=0）返回 argmax 的 one-hot，便于统一做接受/拒绝。
+        """
         cfg = self.cfg
         l = logits.detach().float().clone()
         v = l.numel()
@@ -91,9 +103,11 @@ class Sampler:
                 if 0 <= t < v:
                     l[t] = l[t] * cfg.rep_penalty if l[t] < 0 else l[t] / cfg.rep_penalty
 
-        # 3) 贪心
+        # 3) 贪心：one-hot（后续 top-k/min-p 对 one-hot 无影响）
         if cfg.temperature <= 0:
-            return int(l.argmax().item())
+            probs = torch.zeros_like(l)
+            probs[int(l.argmax().item())] = 1.0
+            return probs
 
         probs = torch.softmax(l / cfg.temperature, dim=-1)
 
@@ -109,8 +123,16 @@ class Sampler:
 
         total = probs.sum()
         if not torch.isfinite(total) or total <= 0:
-            return int(l.argmax().item())
-        probs = probs / total
+            probs = torch.zeros_like(l)
+            probs[int(l.argmax().item())] = 1.0
+            return probs
+        return probs / total
+
+    def logits_to_token(self, logits: torch.Tensor, gen: Sequence[int]) -> int:
+        """logits [V] -> 下一个 token id。gen 为已生成的 token（含 force_prefix）。"""
+        probs = self.distribution(logits, gen)
+        if self.cfg.temperature <= 0:
+            return int(probs.argmax().item())
         return int(torch.multinomial(probs, 1).item())
 
     def is_special(self, tok: int) -> bool:
