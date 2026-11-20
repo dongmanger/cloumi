@@ -276,6 +276,43 @@ def _cmd_convert(args) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- export-c / deploy
+
+def _cmd_export_c(args) -> int:
+    from .export import export_header
+
+    info = export_header(args.ckpt, args.out, vocab_path=args.vocab,
+                         bits=args.bits, fp16_head=args.fp16_head)
+    meta = info["meta"]
+    print(f"[export-c] {info['path']}  {info['bytes'] / 1024:.1f} KB  "
+          f"signature={meta['signature']}  kernel={meta['kernel_version']}")
+    print(f"[export-c] vocab={meta['vocab']} layers={meta['layers']} "
+          f"(blocks={meta['n_weight_blocks']}) d_inner={meta['d_inner']} "
+          f"heads={meta['n_heads']}/{meta['kv_heads']} q_rank={meta['q_rank']} "
+          f"bits={args.bits} fp16_head={args.fp16_head}")
+    return 0
+
+
+def _cmd_deploy(args) -> int:
+    from .backend_c.deploy import DeployConflict, deploy, deployed_header_signature
+
+    try:
+        actions = deploy(args.header, args.target, force=args.force,
+                         update_kernel=args.update_kernel)
+    except DeployConflict as e:
+        print(f"[deploy] 拒绝部署：\n{e}", file=sys.stderr)
+        return 3
+    except (RuntimeError, FileNotFoundError) as e:
+        print(f"[deploy] 失败：{e}", file=sys.stderr)
+        return 2
+    for a in actions:
+        print(f"[deploy] {a}")
+    sig = deployed_header_signature(os.path.join(args.target, "helix_model_data.h"))
+    if sig:
+        print(f"[deploy] 已部署模型签名 signature={sig}")
+    return 0
+
+
 # ---------------------------------------------------------------- 入口
 
 def build_parser() -> argparse.ArgumentParser:
@@ -330,6 +367,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_conv.add_argument("--safetensors", action="store_true",
                         help="目录输出用 model.safetensors")
     p_conv.set_defaults(func=_cmd_convert)
+
+    p_exp = sub.add_parser("export-c", help="导出 C 头文件（INT8 / INT4）")
+    p_exp.add_argument("--ckpt", required=True, help=".pt 或自描述目录")
+    p_exp.add_argument("--out", default=None, help="输出 .h（默认与输入同名）")
+    p_exp.add_argument("--vocab", default=None, help="词表文件（默认自动查找）")
+    p_exp.add_argument("--bits", type=int, default=8, choices=(4, 8))
+    p_exp.add_argument("--fp16-head", action="store_true",
+                       help="tok_emb/out_head 用 FP16（仅 bits=8）")
+    p_exp.set_defaults(func=_cmd_export_c)
+
+    p_dep = sub.add_parser("deploy", help="把 header 与内核部署到固件目录")
+    p_dep.add_argument("--header", required=True, help="export-c 生成的 .h")
+    p_dep.add_argument("--target", required=True, help="固件目录（如 Cloumi-Text-Helix）")
+    p_dep.add_argument("--force", action="store_true",
+                       help="允许覆盖已存在的不同 helix_model_data.h")
+    p_dep.add_argument("--update-kernel", action="store_true",
+                       help="允许覆盖目标侧不同的 helix_inference.h（先备份 .bak）")
+    p_dep.set_defaults(func=_cmd_deploy)
 
     return ap
 

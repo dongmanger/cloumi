@@ -1,0 +1,10 @@
+{
+  "version": "1.1.0",
+  "source": "g:\\Cloumi\\Cloumi-Text-Helix\\helix_inference.h",
+  "source_note": "部署副本（新版），不是 Nucleus/nucleus/text/helix_inference.h（旧版 30KB）",
+  "upstream_sha256": "e8a3eb51408979d02cd41d6c0b21244b83e12c2cc1d557910a55fa77b7c352fd",
+  "upstream_bytes": 35559,
+  "local_sha256": "19dfa9dbbcaf679630cd4e16d84a41179cd68c6b97b9d84e898249ce63ed8687",
+  "local_bytes": 36156,
+  "local_change": "仅新增来源注释段与 HELIX_KERNEL_VERSION 宏"
+}

@@ -23,7 +23,7 @@ cloumi-infer = "cloumi_infer.cli:main"
 include = ["cloumi_infer*"]
 
 [tool.setuptools.package-data]
-cloumi_infer = ["server/static/*.html"]
+cloumi_infer = ["server/static/*.html", "backend_c/*.h", "backend_c/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
