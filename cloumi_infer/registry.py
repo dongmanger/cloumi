@@ -85,7 +85,12 @@ def load_model(path: str, vocab_path: Optional[str] = None,
         if unexpected:
             raise RuntimeError(f"权重存在多余字段: {unexpected[:5]}")
         model = model.to(device)
-        vocab_file = _find_vocab(weight_path, vocab_path) or raw.get("tokenizer")
+        tok = raw.get("tokenizer")
+        if tok and not os.path.isabs(tok):
+            tok = os.path.join(path, tok)
+        vocab_file = vocab_path or tok
+        if not vocab_file or not os.path.isfile(vocab_file):
+            vocab_file = _find_vocab(weight_path, vocab_path)
         vocab = load_vocab(vocab_file) if vocab_file else ByteVocab()
         return LoadedModel(model, vocab, config, path, config.vocab_size)
 

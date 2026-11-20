@@ -253,6 +253,29 @@ def _cmd_serve(args) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- convert
+
+def _cmd_convert(args) -> int:
+    from .convert import convert_to_dir, convert_to_pt
+
+    if os.path.isdir(args.src):
+        if not args.dst.endswith((".pt", ".pth")):
+            print("目录输入时 --dst 必须是 .pt 文件路径", file=sys.stderr)
+            return 2
+        out = convert_to_pt(args.src, args.dst, vocab_path=args.vocab)
+        print(f"[convert] 目录 -> {out}")
+        return 0
+
+    if not os.path.isfile(args.src):
+        print(f"源不存在：{args.src}", file=sys.stderr)
+        return 2
+    payload = convert_to_dir(args.src, args.dst, vocab_path=args.vocab,
+                             safetensors=args.safetensors)
+    print(f"[convert] -> {args.dst}  weights={payload['weights']} "
+          f"signature={payload['signature']}")
+    return 0
+
+
 # ---------------------------------------------------------------- 入口
 
 def build_parser() -> argparse.ArgumentParser:
@@ -298,6 +321,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--rag-threshold", type=float, default=0.7)
     p_serve.add_argument("--log-level", default="info")
     p_serve.set_defaults(func=_cmd_serve)
+
+    p_conv = sub.add_parser("convert", help=".pt ↔ 自描述目录")
+    p_conv.add_argument("--src", required=True,
+                        help=".pt 文件（导出目录）或目录（导出 .pt）")
+    p_conv.add_argument("--dst", required=True, help="目标路径")
+    p_conv.add_argument("--vocab", default=None, help="词表文件（默认自动查找）")
+    p_conv.add_argument("--safetensors", action="store_true",
+                        help="目录输出用 model.safetensors")
+    p_conv.set_defaults(func=_cmd_convert)
 
     return ap
 
