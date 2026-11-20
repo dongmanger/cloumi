@@ -1,0 +1,25 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.env
+
+# 权重与推理产物（不入库）
+*.pt
+*.pth
+*.safetensors
+*.bin
+models/
+runs/
+out/
+
+# 生成的 C 权重头（体积大，由导出命令生成）
+helix_model_data*.h
+!cloumi_infer/backend_c/*.h
+
+# 临时/调试
+_tmp_*
+_probe_*
+*.log
