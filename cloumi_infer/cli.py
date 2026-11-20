@@ -212,6 +212,47 @@ def _cmd_bench(args) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- serve
+
+def _split_spec(raw: str) -> tuple:
+    """name=/path/model.pt 或直接 /path/model.pt（用文件名做模型名）。"""
+    name, sep, path = raw.partition("=")
+    if sep:
+        return name, path
+    base = os.path.basename(raw.rstrip("\\/"))
+    return os.path.splitext(base)[0] or "default", raw
+
+
+def _cmd_serve(args) -> int:
+    try:
+        import uvicorn
+    except ImportError:
+        print("需要安装服务依赖：pip install -e .[server]", file=sys.stderr)
+        return 1
+
+    from .server.app import Gate, create_app, load_entries
+    from .server.rag_flow import RagFlow
+
+    specs = [_split_spec(m) for m in args.model]
+    entries = load_entries(specs, _resolve_device(args.device))
+
+    rag = None
+    kb = (args.knowledge or "").strip()
+    if kb and kb.lower() not in ("none", "off", "0"):
+        if not os.path.isdir(kb):
+            print(f"知识库目录不存在：{kb}", file=sys.stderr)
+            return 2
+        rag = RagFlow(kb, args.rag_threshold)
+        print(f"[rag] 知识条目 {len(rag.kb)} 条，自动启用阈值 {args.rag_threshold}",
+              flush=True)
+
+    app = create_app(entries, Gate(args.max_queue), rag)
+    print(f"[serve] http://{args.host}:{args.port}  模型={list(entries)}  "
+          f"排队上限={args.max_queue}", flush=True)
+    uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
+    return 0
+
+
 # ---------------------------------------------------------------- 入口
 
 def build_parser() -> argparse.ArgumentParser:
@@ -243,6 +284,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--max-tokens", type=int, default=64)
     p_bench.add_argument("--repeats", type=int, default=3)
     p_bench.set_defaults(func=_cmd_bench)
+
+    p_serve = sub.add_parser("serve", help="OpenAI 兼容服务 + Web 调试台")
+    p_serve.add_argument("--model", action="append", required=True,
+                         help="模型规格 name=path，可重复（服务端按 model 字段路由）")
+    p_serve.add_argument("--device", default="cpu", help="cpu / cuda / auto")
+    p_serve.add_argument("--host", default="127.0.0.1")
+    p_serve.add_argument("--port", type=int, default=8000)
+    p_serve.add_argument("--max-queue", type=int, default=8,
+                         help="除执行中的 1 个外允许排队的请求数，超出返回 429")
+    p_serve.add_argument("--knowledge", default=None,
+                         help="知识库目录（启用 RAG）；不填则关闭")
+    p_serve.add_argument("--rag-threshold", type=float, default=0.7)
+    p_serve.add_argument("--log-level", default="info")
+    p_serve.set_defaults(func=_cmd_serve)
 
     return ap
 

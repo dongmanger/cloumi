@@ -6,22 +6,24 @@ build-backend = "setuptools.build_meta"
 name = "cloumi-infer"
 version = "0.1.0"
 description = "Self-contained inference framework for Cloumi Helix models"
-requires-python = ">=3.10"
+requires-python = ">=3.8"
 dependencies = [
     "torch>=2.1",
-    "numpy>=1.24",
 ]
 
 [project.optional-dependencies]
 server = ["fastapi>=0.110", "uvicorn>=0.27"]
-convert = ["safetensors>=0.4"]
-dev = ["pytest>=8"]
+convert = ["numpy>=1.24", "safetensors>=0.4"]
+dev = ["pytest>=8", "httpx>=0.24"]
 
 [project.scripts]
 cloumi-infer = "cloumi_infer.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["cloumi_infer*"]
+
+[tool.setuptools.package-data]
+cloumi_infer = ["server/static/*.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
