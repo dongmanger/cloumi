@@ -40,28 +40,40 @@
 | `nucleus/text/helix_inference.h` | `cloumi_infer/backend_c/helix_inference.h` | **不要用仓库旧版**，见第 5 节 |
 | `deploy_esp32.py` | `cloumi_infer/backend_c/deploy.py` | 重写：加 sha256/版本校验，禁止静默覆盖 |
 
-## 4. 目标目录结构
+## 4. 实际目录结构（P1 采用平铺，验证稳定后再拆 model/ 子包）
 
 ```
 CloumiInfer/
 ├── cloumi_infer/
-│   ├── backend.py           # 只含 torch 后端抽象
-│   ├── config.py            # ModelConfig（含开关集与签名）
-│   ├── tokenizer.py         # ByteVocab / BPE
-│   ├── sampling.py          # 单一采样实现（min-p / greedy / rep / 首标点 / min_gen）
-│   ├── engine.py            # InferenceEngine：prefill / step / generate / stream
-│   ├── registry.py          # 模型发现与加载（.pt / 自描述目录）
-│   ├── convert.py           # .pt <-> 自描述目录
-│   ├── model/               # helix.py / msm.py / neuromod.py / fused 算子
-│   ├── server/              # FastAPI（OpenAI 兼容 + SSE）+ static/index.html
-│   ├── export/              # 量化 + C header 导出
-│   ├── backend_c/           # helix_inference.h + deploy
-│   ├── rag/                 # knowledge base + grounding（可选）
-│   └── cli.py               # chat / generate / bench / serve / convert / export-c
-├── tests/
+│   ├── backend.py           # 从 nucleus 复制的后端抽象（仅 torch）
+│   ├── helix.py             # 模型定义（forward + step + create_cache + from_checkpoint）
+│   ├── msm.py neuromod.py ssm_fused.py window_attn_fused.py
+│   ├── tokenizer.py         # 由 vocab.py 复制（ChineseVocab/ByteVocab/BPEVocab）
+│   ├── rag.py kb.py arith.py quantize.py c_serialize.py
+│   ├── config.py            # ModelConfig（含 signature() 供 C 后端校验）
+│   ├── sampling.py          # 唯一采样实现（PAD/UNK/SOS 屏蔽 + min-p + rep + 首标点 + min_gen）
+│   ├── engine.py            # InferenceEngine / Session / GenerationResult / bench
+│   ├── registry.py          # load_model / load_vocab（.pt 或自描述目录）
+│   ├── cli.py               # 待做
+│   ├── server/              # 待做（app.py + static/index.html）
+│   ├── export/              # 待做（量化 + C header）
+│   └── backend_c/           # 待做（新版内核 + deploy 校验）
+├── tests/test_parity.py     # 已通过：增量 vs 全量、采样器行为
 ├── REMIND.md
 └── pyproject.toml
 ```
+
+关键 API（已实现，勿改签名）：
+
+```python
+eng = InferenceEngine(model, vocab, device="cpu", vocab_size=None)
+r = eng.generate(prompt, SamplingConfig(...))          # -> GenerationResult
+for delta in eng.generate(prompt, cfg, stream=True):   # 增量文本
+    ...                                                 # 最后一项为 {"__result__": GenerationResult}
+eng.bench(prompt, max_tokens=64, repeats=3)             # -> dict
+loaded = load_model(path, vocab_path=None, device="cpu")# -> LoadedModel(model, vocab, config, path, vocab_size)
+```
+
 
 ## 5. 已知坑（必须处理，勿重犯）
 
@@ -110,3 +122,13 @@ python -m cloumi_infer.cli chat --ckpt run/model.pt
 ## 9. 进度记录
 
 - 2026-11-20：完成需求对齐，创建独立仓库与交接文档。
+- 2026-11-20：P0/P1/P2 完成 —— 模型定义自包含迁移（零 import 修改，因原文件全用相对导入）、
+  `ModelConfig` / `sampling` / `engine` / `registry` 落地；`tests/test_parity.py` 全部通过
+  （增量 vs 全量 max|Δ| < 1e-5）；提交 `66f55a3`。
+  - 本机环境：Windows Python 3.8.10 + torch 2.4.1+cpu，**numpy 已损坏**（torch 报
+    `Failed to initialize NumPy`），涉及 numpy 的导出/量化功能需修复环境或改用 WSL 的
+    `/opt/rocm-env/bin/python`。
+  - 已装 pytest 8.3.5。
+  - 有意与 Nucleus 不同的点：采样器统一屏蔽 PAD/UNK/SOS（Nucleus 靠外层重试兜底）；
+    EOS 仅在 `min_gen` 内屏蔽。
+- 下一步：P3 CLI → P4 server（OpenAI+SSE+调试台）→ P5 convert → P6 C 后端。
