@@ -129,14 +129,31 @@ def _build_draft(args, vocab_size: int, device: str):
 def _load(args) -> tuple[LoadedModel, InferenceEngine]:
     device = _resolve_device(args.device)
     loaded = load_model(args.ckpt, vocab_path=args.vocab, device=device)
+    vocab = loaded.vocab
+    vocab_size = loaded.vocab_size
+    if getattr(args, "kernifer", False):
+        from .reasoning import ensure_kernifer_vocab
+        extra = tuple((loaded.meta or {}).get("extra_chars") or ())
+        vocab = ensure_kernifer_vocab(loaded, extra_chars=extra)
+        vocab_size = vocab.size()
     n_params = sum(p.numel() for p in loaded.model.parameters())
     print(f"[cloumi-infer] {os.path.basename(str(loaded.path))} "
-          f"params={n_params:,} vocab={loaded.vocab_size} device={device}",
+          f"params={n_params:,} vocab={vocab_size} device={device}",
           file=sys.stderr, flush=True)
-    draft = _build_draft(args, loaded.vocab_size, device)
-    eng = InferenceEngine(loaded.model, loaded.vocab, device=device,
-                          vocab_size=loaded.vocab_size, draft=draft)
+    draft = _build_draft(args, vocab_size, device)
+    eng = InferenceEngine(loaded.model, vocab, device=device,
+                          vocab_size=vocab_size, draft=draft)
     return loaded, eng
+
+
+def _kernifer_summary(eng, text: str) -> dict:
+    """回放一次协议轨迹，返回可序列化摘要（不做模型调用）。"""
+    from .reasoning import KerniferRunner
+    rr = KerniferRunner(eng, vocab=eng.vocab).run(text)
+    ans = rr.answer
+    return {"nodes": len(rr.kernifer.nodes), "errors": len(rr.errors),
+            "answer": ans.value if ans else "",
+            "answer_version": ans.version if ans else 0}
 
 
 # ---------------------------------------------------------------- chat
@@ -172,6 +189,9 @@ def _cmd_chat(args) -> int:
         if result is not None:
             print(f"[{result.completion_tokens} tok, {result.tokens_per_s} tok/s, "
                   f"TTFT {result.ttft_ms} ms]", flush=True)
+            if getattr(args, "kernifer", False):
+                print("[kernifer] " + json.dumps(_kernifer_summary(eng, line + result.text),
+                                                 ensure_ascii=False), flush=True)
 
 
 # ---------------------------------------------------------------- generate
@@ -219,6 +239,9 @@ def _cmd_generate(args) -> int:
                     "decode_mode": r.decode_mode,
                     "decode_stats": r.decode_stats,
                 }
+                if getattr(args, "kernifer", False):
+                    # 轨迹里的 parent 可能指向 prompt 里的节点，必须整条回放
+                    record["kernifer"] = _kernifer_summary(eng, item["prompt"] + r.text)
                 if out:
                     out.write(json.dumps(record, ensure_ascii=False) + "\n")
                     out.flush()
@@ -251,6 +274,9 @@ def _cmd_generate(args) -> int:
             print(f"[{result.completion_tokens} tok, {result.tokens_per_s} tok/s, "
                   f"TTFT {result.ttft_ms} ms, 总 {result.total_ms} ms]",
                   file=sys.stderr)
+        if result is not None and getattr(args, "kernifer", False):
+            print("[kernifer] " + json.dumps(_kernifer_summary(eng, prompt + result.text),
+                                             ensure_ascii=False), file=sys.stderr)
         return 0
 
     r = eng.generate(prompt, cfg)
@@ -258,6 +284,9 @@ def _cmd_generate(args) -> int:
     if args.stats:
         print(f"[{r.completion_tokens} tok, {r.tokens_per_s} tok/s, "
               f"TTFT {r.ttft_ms} ms, 总 {r.total_ms} ms]", file=sys.stderr)
+    if getattr(args, "kernifer", False):
+        print("[kernifer] " + json.dumps(_kernifer_summary(eng, prompt + r.text),
+                                         ensure_ascii=False), file=sys.stderr)
     return 0
 
 
@@ -391,11 +420,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat = sub.add_parser("chat", help="交互式对话")
     _add_model_args(p_chat)
     _add_sampling_args(p_chat)
+    p_chat.add_argument("--kernifer", action="store_true",
+                        help="启用 Kernifer 协议词表并回放生成轨迹（需带标记的 ckpt）")
     p_chat.set_defaults(func=_cmd_chat)
 
     p_gen = sub.add_parser("generate", help="单条或批量生成")
     _add_model_args(p_gen)
     _add_sampling_args(p_gen)
+    p_gen.add_argument("--kernifer", action="store_true",
+                       help="启用 Kernifer 协议词表并把轨迹回放结果附在输出里")
     p_gen.add_argument("--prompt", default=None, help="单条 prompt")
     p_gen.add_argument("--input", default=None,
                        help="批量输入（.jsonl 或纯文本，每行一条）")

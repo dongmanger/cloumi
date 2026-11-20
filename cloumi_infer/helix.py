@@ -1012,6 +1012,10 @@ class HelixLM(B.nn.Module):
         ckpt 元数据含全部结构超参；旧版 ckpt 缺省字段回退到默认值。
         """
         ckpt = B.torch.load(path, map_location="cpu", weights_only=False)
+        # 部分 ckpt（Kernifer SFT）把结构超参放在顶层 meta 子字典里，
+        # 摊平后下面的 get 调用无需区分两种保存格式。
+        if isinstance(ckpt.get("meta"), dict):
+            ckpt = {**ckpt["meta"], **{k: v for k, v in ckpt.items() if k != "meta"}}
         model = cls(ckpt["vocab_size"], ckpt["embed"], ckpt["layers"],
                     ckpt.get("max_seq", 96), dropout,
                     d_state=ckpt.get("d_state", 16), n_scales=ckpt.get("n_scales", 2),

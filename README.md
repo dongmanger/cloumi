@@ -4,6 +4,9 @@ Cloumi Helix 模型的独立推理框架（暂定名）。类比 DeepSeek 的 De
 自成一套仓库，**不 import nucleus**。
 
 - Python 推理内核 + 统一采样器（`sampling.py` 是全框架唯一的 token 选择实现）
+- 三种解码：`standard`、`silent-dash`（Engram 草稿投机，主模型整段验证）、
+  `early-rise`（早退层高置信提前出词）
+- Kernifer 协议层：控制标记词表、轨迹解析与状态机回放、约束解码白名单
 - OpenAI 兼容服务（`/v1/chat/completions` + SSE）+ Web 调试台
 - 权重：`.pt`（兼容现状）与自描述目录（`config.json + tokenizer.json + 权重`）互转
 - C 后端：INT8/INT4 量化导出、内核版本与 sha256 校验、安全的部署流程
@@ -33,8 +36,37 @@ cloumi-infer bench  --ckpt checkpoints/text_model.pt --max-tokens 64 --repeats 3
 --rep-penalty --min-gen --force-prefix --seed --no-ban-punct`。
 `--temperature 0` 为贪心；`--seed` 可复现随机采样。
 
+解码附属物：
+
+```bash
+# 投机解码：草稿可以是独立权重，也可以随机初始化（仅验证通路）
+cloumi-infer generate --ckpt run/model.pt --decode-mode silent-dash \
+    --draft checkpoints/engram_draft.pt --gamma 4 --prompt "你好"
+
+# 早退解码：需要 ckpt 带 early_exit_layers
+cloumi-infer generate --ckpt run/model.pt --decode-mode early-rise \
+    --early-threshold 0.9 --prompt "你好"
+```
+
+`--draft` 加载独立草稿权重（Nucleus 训练时临时构建，**不随主 ckpt 保存**）；
+`--draft-slots N` 随机初始化草稿表，只用于打通链路，不保证加速。
+
+Kernifer 协议（需要训练过控制标记的 ckpt）：
+
+```bash
+cloumi-infer generate --ckpt Kernifer/ckpt/kernifer_human_v3.pt \
+    --vocab checkpoints/pro/45m/Cloumi-V1-Electron-45M-Pro.pt.vocab.json \
+    --kernifer --temperature 0 --max-tokens 160 \
+    --prompt "<|thread p role=prover|>
+<question id=1 parent=0> 所有麻雀都是鸟，咪咪是麻雀。咪咪是鸟吗？请逐步推理。
+"
+```
+
+输出末尾会附 `[kernifer] {"nodes":6,"errors":0,"answer":""}`：轨迹被解析成
+状态机后的节点数、无法回放的动作数、答案槽当前值。
+
 批量输入支持 `.jsonl`（每行 `{"prompt": "..."}`）与纯文本（每行一条），输出每行一条
-JSON 记录（prompt / text / 用量 / TTFT / tok/s）。
+JSON 记录（prompt / text / 用量 / TTFT / tok/s；`--kernifer` 时附 `kernifer` 摘要）。
 
 ## Python API
 
@@ -54,7 +86,28 @@ for piece in eng.generate("你好", SamplingConfig(max_tokens=64), stream=True):
 ```
 
 `GenerationResult`：`text / prompt_tokens / completion_tokens / ttft_ms / total_ms /
-tokens_per_s / steps`。
+tokens_per_s / steps / decode_mode / decode_stats`。
+
+Kernifer 协议层：
+
+```python
+from cloumi_infer.reasoning import KerniferRunner, KerniferVocab, replay
+
+# 1) 离线回放已有轨迹（不调模型）
+rr = replay("<|thread p role=prover|>\n<question id=1 parent=0> 1+1=?\n"
+            "<step id=2 parent=1> 1+1=2\n<|ans v=1|> 2")
+print(rr.answer.value, len(rr.kernifer.nodes), rr.errors)
+
+# 2) 用引擎生成轨迹并回放（需带协议标记的 ckpt）
+runner = KerniferRunner(eng)
+result, rr = runner.generate_and_run(prompt, SamplingConfig(temperature=0))
+
+# 3) 约束解码：只允许控制标记与指定 id
+cfg = runner.constrained_cfg(SamplingConfig(temperature=0), extra_ids=[...])
+```
+
+`replay` 对真实模型输出容错（`</step` 开标签、`back node=` 别名、引用不存在的
+节点等），失败动作进 `rr.errors`，不会中断整条轨迹。
 
 ## 权重格式
 

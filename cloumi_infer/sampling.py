@@ -48,6 +48,9 @@ class SamplingConfig:
     decode_mode: str = "standard"     # standard | silent-dash | early-rise
     gamma: int = 4                    # silent-dash：每轮草稿 propose 的 token 数
     early_threshold: float = 0.9      # early-rise：早退层置信度阈值
+    # ---- 约束解码（Kernifer 协议层用） ----
+    # None = 不约束；给定序列时只允许这些 id 被采样（与基础屏蔽取交集）
+    allowed_ids: Optional[Sequence[int]] = None
 
     def normalized(self) -> "SamplingConfig":
         return SamplingConfig(
@@ -63,6 +66,8 @@ class SamplingConfig:
             decode_mode=self.decode_mode or "standard",
             gamma=max(1, int(self.gamma)),
             early_threshold=float(self.early_threshold),
+            allowed_ids=(None if self.allowed_ids is None
+                         else tuple(int(t) for t in self.allowed_ids)),
         )
 
 
@@ -103,10 +108,26 @@ class Sampler:
                 if 0 <= t < v:
                     l[t] = l[t] * cfg.rep_penalty if l[t] < 0 else l[t] / cfg.rep_penalty
 
+        # 2.5) 约束解码白名单（Kernifer）：只与「基础屏蔽后仍可用」的 id 取交集。
+        # 白名单不能解锁 PAD/UNK/SOS/min_gen 内的 EOS；若交集为空则忽略白名单，
+        # 否则会把被屏蔽的 id 当成唯一候选输出。
+        allow = None
+        if cfg.allowed_ids is not None:
+            cand = [int(t) for t in cfg.allowed_ids
+                    if 0 <= int(t) < v and torch.isfinite(l[int(t)])]
+            if cand:
+                keep = torch.zeros(v, dtype=torch.bool, device=l.device)
+                keep[cand] = True
+                l = l.masked_fill(~keep, -float("inf"))
+                allow = cand
+
         # 3) 贪心：one-hot（后续 top-k/min-p 对 one-hot 无影响）
         if cfg.temperature <= 0:
             probs = torch.zeros_like(l)
-            probs[int(l.argmax().item())] = 1.0
+            best = int(l.argmax().item())
+            if not torch.isfinite(l[best]) and allow:
+                best = allow[0]
+            probs[best] = 1.0
             return probs
 
         probs = torch.softmax(l / cfg.temperature, dim=-1)

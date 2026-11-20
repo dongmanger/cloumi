@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 import torch
@@ -25,6 +25,7 @@ class LoadedModel:
     config: ModelConfig
     path: str
     vocab_size: int
+    meta: dict = field(default_factory=dict)   # ckpt 顶层元数据（extra_chars 等）
 
 
 def load_vocab(path: str):
@@ -92,7 +93,9 @@ def load_model(path: str, vocab_path: Optional[str] = None,
         if not vocab_file or not os.path.isfile(vocab_file):
             vocab_file = _find_vocab(weight_path, vocab_path)
         vocab = load_vocab(vocab_file) if vocab_file else ByteVocab()
-        return LoadedModel(model, vocab, config, path, config.vocab_size)
+        extra = {k: v for k, v in ckpt.items() if k not in ("state_dict", "meta")}
+        return LoadedModel(model, vocab, config, path, config.vocab_size,
+                           meta={**(ckpt.get("meta") or {}), **extra})
 
     if not os.path.isfile(path):
         raise FileNotFoundError(path)
@@ -103,7 +106,8 @@ def load_model(path: str, vocab_path: Optional[str] = None,
         raise ValueError(f"不是有效的 checkpoint（缺 state_dict）: {path}")
 
     # 同目录 config.json 可显式覆盖 ckpt 元数据（补旧版 ckpt 缺失的开关）
-    meta = dict(ckpt)
+    # 部分 ckpt（Kernifer SFT）把结构超参放在顶层 meta 子字典里
+    meta = dict(ckpt.get("meta") or ckpt)
     side_cfg = os.path.join(os.path.dirname(path), "config.json")
     if os.path.isfile(side_cfg):
         with open(side_cfg, encoding="utf-8") as f:
@@ -113,7 +117,7 @@ def load_model(path: str, vocab_path: Optional[str] = None,
     config = ModelConfig.from_dict(meta)
     model = HelixLM.from_checkpoint(path, device=None)
     # 若旁路 config 与 ckpt 不一致，重建模型
-    ckpt_cfg = ModelConfig.from_dict(ckpt)
+    ckpt_cfg = ModelConfig.from_dict(ckpt.get("meta") or ckpt)
     if config.signature() != ckpt_cfg.signature():
         model = HelixLM(**config.to_kwargs())
         model.load_state_dict(ckpt["state_dict"])

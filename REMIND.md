@@ -111,6 +111,15 @@ loaded = load_model(path, vocab_path=None, device="cpu")# -> LoadedModel(model, 
 10. **Nucleus 的 `tok < 4 → continue` 是死循环**：`generate_incremental` 遇到 UNK/SOS
     时既不推进 logits 也不退出，直到 `max_gen` 耗尽。本框架改为屏蔽后重采样
    （`test_engine_resamples_unk`），这是**有意差异**。
+11. **SilentDash 草稿权重不在主 ckpt 里**：Nucleus 训练时临时构建 EngramDraft，
+    保存 ckpt 时不写草稿表。推理端要么单独 `--draft` 加载，要么 `--draft-slots N`
+    随机初始化（只验证通路，CPU 上全量验证比逐 token 解码更慢，实测 129→88 tok/s）。
+12. **Kernifer ckpt 的结构超参在 `meta` 子字典里**：`registry.load_model` 与
+    `HelixLM.from_checkpoint` 已摊平 `ckpt["meta"]`；早期 `kernifer_sft.pt` 连 meta
+    都不全（缺 embed 等），需从原始 Pro 权重补，加载前报 KeyError 属预期。
+13. **协议模型输出常写错标记**：`</step` 当 `<step`、`<|back node=` 当 `to=`、
+    `<|ans to=3|>` 不带答案文本。`replay` 对前两者容错并记录其余到 `errors`；
+    45M 原型答案槽经常为空，属基座能力问题（DESIGN.md 6.5 已记录）。
 
 ## 6. 阶段计划
 
@@ -122,6 +131,12 @@ loaded = load_model(path, vocab_path=None, device="cpu")# -> LoadedModel(model, 
 - [x] P5 权重：`.pt` 加载 + `convert` 自描述格式
 - [x] P6 C 后端：新版内核入库 + 导出 + deploy 校验
 - [ ] P7 文档与发布：README、benchmark 数据、`0.1.0`
+- [x] P8 解码附属物：`silent-dash`（Engram 草稿 + 主模型整段验证）与
+  `early-rise`（早退层置信度提前出词），接入引擎 / CLI / 服务（`decode_mode`）
+- [x] P9 Kernifer 协议层：控制标记词表（注入式 `KerniferVocab`）、轨迹解析
+  `parse_trace` / 状态机回放 `replay`、`KerniferRunner`、约束解码 `allowed_ids`
+- [ ] P10 C 后端补齐：MLA / MoE / EarlyRise / Engram / Hadamard 的导出与内核
+  （当前 C 内核仅覆盖 GQA / 低秩或全秩 Q / RouteGate / FrozenState / RoPE）
 
 ## 7. 对拍门槛（验收标准）
 
@@ -169,4 +184,16 @@ numpy 初始化失败）+ pytest 8.3.5 + fastapi/uvicorn/httpx。
     `deploy` 冲突返回 3，目标内核默认保留，需 `--update-kernel` 才覆盖。
 - 2026-11-20：真实 ckpt 对拍（见第 7 节）发现并修复 **EOS 被特殊 token 防御吞掉**的
   严重缺陷（4/15 用例表现为「该停不停」），补两条引擎级回归测试；全量 22 个测试通过。
-- 下一步：P7 完稿 README、版本 `0.1.0` 发布提交。
+- 2026-11-21：P8 解码附属物 —— `silent_dash_stream` / `early_rise_stream` 落地，
+  `SamplingConfig` 增加 `decode_mode/gamma/early_threshold`，CLI（`--decode-mode/
+  --draft/--draft-slots/--early-threshold`）与服务（请求体字段 + 400 预检）接入。
+  `text_model_v2.pt` 实测：标准 16 token ≈129 tok/s；silent-dash + 随机草稿
+  ≈88 tok/s、`accepted=0` 仍产出同样 16 token（验证「草稿全错仍正确」）；
+  随机 HelixLM（`early_exit_layers=[1]`）验证早退两条分支。测试 31 passed。
+- 2026-11-21：P9 Kernifer 协议层 —— `reasoning/{kernifer,protocol,runner}.py`；
+  `KerniferVocab` 改为注入式（不 import Nucleus），`parse_trace` 容错
+  `</step`、`back node=` 等真实模型写法，`replay` 记录错误而不中断；
+  `Sampler.distribution` 应用 `allowed_ids`（与 PAD/UNK/SOS 屏蔽取交集，
+  交集为空则忽略白名单）。`kernifer_human_v3.pt` 端到端：整条轨迹回放
+  `nodes=6 / errors=0`，答案为空（45M 基座能力问题，非协议问题）。测试 43 passed。
+- 下一步：P10 C 后端补齐附属结构；P7 README 与 `0.1.0` 发布。
