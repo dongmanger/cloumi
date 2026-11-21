@@ -64,8 +64,14 @@ def _rope(g, x, cos, sin, dim):
 
 
 def build_llama_graph(cfg: LlamaConfig, batch: int = 1, seq: int = 1,
-                      kv_len: Optional[int] = None) -> LlamaGraph:
-    """构建 Llama 前向图；``kv_len`` 缺省等于 ``seq``（空 cache）。"""
+                      kv_len: Optional[int] = None,
+                      quant: Optional[str] = None) -> LlamaGraph:
+    """构建 Llama 前向图；``kv_len`` 缺省等于 ``seq``（空 cache）。
+
+    ``quant="int8"`` 时，attention/MLP 的线性层改走 ``linear_i8``
+    （权重以 int8 ``[in,out]`` + 逐列 scale ``[out]`` 进入图）；``None`` 或
+    ``"int4"``（宿主侧已反量化成 f32）走普通 ``matmul``。
+    """
     af = import_af()
     from aetherflow.ir.types import f32, i32
 
@@ -76,6 +82,8 @@ def build_llama_graph(cfg: LlamaConfig, batch: int = 1, seq: int = 1,
         raise ValueError("batch 与 seq 必须为正，得到 %d / %d" % (batch, seq))
     if kv_len < seq:
         raise ValueError("kv_len(%d) 不能小于 seq(%d)" % (kv_len, seq))
+    if quant not in (None, "int8"):
+        raise ValueError("graph_llama 只接受 quant=None/int8，得到 %r" % (quant,))
 
     E = int(cfg.hidden_size)
     H = int(cfg.num_heads)
@@ -98,6 +106,27 @@ def build_llama_graph(cfg: LlamaConfig, batch: int = 1, seq: int = 1,
         weight_shapes[name] = tuple(int(d) for d in shape)
         return g.input(name, f32[weight_shapes[name]])
 
+    def affine(x, base: str, in_dim: int, out_dim: int, bias_val=None):
+        """线性层：INT8 走 ``linear_i8``，否则预转置权重 + matmul。"""
+        base = "w." + base
+        if quant == "int8":
+            from aetherflow.ir.types import i8
+            qn, sn = base + ".q", base + ".scale"
+            weight_names.extend([qn, sn])
+            weight_shapes[qn] = (int(in_dim), int(out_dim))
+            weight_shapes[sn] = (int(out_dim),)
+            qw = g.input(qn, i8[weight_shapes[qn]])
+            sc = g.input(sn, f32[weight_shapes[sn]])
+            args = [x, qw, sc]
+            if bias_val is not None:
+                args.append(bias_val)
+            return g.linear_i8(*args)
+        w = weight(base + ".weight", (int(in_dim), int(out_dim)))
+        out = g.matmul(x, w)
+        if bias_val is not None:
+            out = g.add(out, bias_val)
+        return out
+
     ids = g.input("ids", i32[(batch, seq)])
     cos = g.input("cos", f32[(seq, hd)])
     sin = g.input("sin", f32[(seq, hd)])
@@ -116,14 +145,7 @@ def build_llama_graph(cfg: LlamaConfig, batch: int = 1, seq: int = 1,
     for i in range(n_layers):
         p = "layers.%d." % i
         ln1 = weight("w." + p + "ln1.weight", (E,))
-        wq = weight("w." + p + "attn.q_proj.weight", (E, H * hd))
-        wk = weight("w." + p + "attn.k_proj.weight", (E, KH * hd))
-        wv = weight("w." + p + "attn.v_proj.weight", (E, KH * hd))
-        wo = weight("w." + p + "attn.o_proj.weight", (H * hd, E))
         ln2 = weight("w." + p + "ln2.weight", (E,))
-        wg = weight("w." + p + "mlp.gate.weight", (E, int(cfg.intermediate_size)))
-        wu = weight("w." + p + "mlp.up.weight", (E, int(cfg.intermediate_size)))
-        wd = weight("w." + p + "mlp.down.weight", (int(cfg.intermediate_size), E))
         if bias:
             bq = weight("w." + p + "attn.q_proj.bias", (H * hd,))
             bk = weight("w." + p + "attn.k_proj.bias", (KH * hd,))
@@ -135,13 +157,9 @@ def build_llama_graph(cfg: LlamaConfig, batch: int = 1, seq: int = 1,
             bd = weight("w." + p + "mlp.down.bias", (E,))
 
         h = g.rmsnorm(x, ln1, axes=(-1,), eps=eps)
-        q = g.matmul(h, wq)                            # [B,S,H*hd]
-        k = g.matmul(h, wk)                            # [B,S,KH*hd]
-        v = g.matmul(h, wv)
-        if bias:
-            q = g.add(q, bq)
-            k = g.add(k, bk)
-            v = g.add(v, bv)
+        q = affine(h, p + "attn.q_proj", E, H * hd, bq if bias else None)
+        k = affine(h, p + "attn.k_proj", E, KH * hd, bk if bias else None)
+        v = affine(h, p + "attn.v_proj", E, KH * hd, bv if bias else None)
 
         # [B,S,H*hd] -> [B,H,S,hd]
         qh = g.transpose(g.reshape(q, shape=(batch, seq, H, hd)), perm=(0, 2, 1, 3))
@@ -172,20 +190,18 @@ def build_llama_graph(cfg: LlamaConfig, batch: int = 1, seq: int = 1,
                           scale=1.0 / math.sqrt(hd), dropout=0.0)
         ctx = g.reshape(g.transpose(ctx, perm=(0, 2, 1, 3)),
                         shape=(batch, seq, H * hd))
-        attn_out = g.matmul(ctx, wo)
-        if bias:
-            attn_out = g.add(attn_out, bo)
+        attn_out = affine(ctx, p + "attn.o_proj", H * hd, E,
+                          bo if bias else None)
         x = g.add(x, attn_out)
 
         h2 = g.rmsnorm(x, ln2, axes=(-1,), eps=eps)
-        gate = g.matmul(h2, wg)
-        up = g.matmul(h2, wu)
-        if mlp_bias:
-            gate = g.add(gate, bg)
-            up = g.add(up, bu)
-        ff = g.matmul(g.mul(g.silu(gate), up), wd)
-        if mlp_bias:
-            ff = g.add(ff, bd)
+        F = int(cfg.intermediate_size)
+        gate = affine(h2, p + "mlp.gate", E, F,
+                      bg if mlp_bias else None)
+        up = affine(h2, p + "mlp.up", E, F,
+                    bu if mlp_bias else None)
+        ff = affine(g.mul(g.silu(gate), up), p + "mlp.down", F, E,
+                    bd if mlp_bias else None)
         x = g.add(x, ff)
 
     ln_final = weight("w.ln_final.weight", (E,))
@@ -215,19 +231,50 @@ def build_llama_graph(cfg: LlamaConfig, batch: int = 1, seq: int = 1,
 # --------------------------------------------------------------------------
 
 
-def flat_weights(model) -> Dict[str, np.ndarray]:
+def flat_weights(model, quant: Optional[str] = None) -> Dict[str, np.ndarray]:
     """把 torch 模型参数摊平成图输入，线性权重预转置 [in, out]。
 
     ``named_parameters`` 会自动去重共享参数（tie_word_embeddings 时
     ``out_head.weight`` 就是 ``tok_emb.weight`` 本身），所以这里按 tie 与否
     决定是否补 ``w.out_head.weight``。
+
+    量化模块单独处理：
+    - ``quant="int8"`` 且权重是 INT8：喂 ``.q``（int8，[in,out]）与
+      ``.scale``（[out]），图里走 ``linear_i8``；
+    - 其余情况（INT4 / 图不支持 int8）：宿主侧反量化成 f32 再喂，
+      图结构不变。
     """
     import torch.nn as nn
 
+    from ..lowbit import Int4WeightLinear, Int8WeightLinear
+
+    out: Dict[str, np.ndarray] = {}
+    handled = set()
+    for base, m in model.named_modules():
+        if isinstance(m, Int8WeightLinear):
+            if quant == "int8":
+                q = m.weight.detach().to("cpu")
+                out["w." + base + ".q"] = np.ascontiguousarray(q.numpy().T)
+                out["w." + base + ".scale"] = m.scale.detach().to(
+                    "cpu", torch.float32).numpy().copy()
+            else:
+                w = m.dequantized_weight().detach().to("cpu", torch.float32)
+                out["w." + base + ".weight"] = np.ascontiguousarray(w.numpy().T)
+        elif isinstance(m, Int4WeightLinear):
+            w = m.dequantized_weight().detach().to("cpu", torch.float32)
+            out["w." + base + ".weight"] = np.ascontiguousarray(w.numpy().T)
+        else:
+            continue
+        if m.bias is not None:
+            out["w." + base + ".bias"] = m.bias.detach().to(
+                "cpu", torch.float32).numpy().copy()
+        handled.update((base + ".weight", base + ".scale", base + ".bias"))
+
     linear = {name + ".weight" for name, m in model.named_modules()
               if isinstance(m, nn.Linear)}
-    out: Dict[str, np.ndarray] = {}
     for name, p in model.named_parameters():
+        if name in handled:
+            continue
         arr = p.detach().to("cpu", dtype=torch.float32).numpy()
         if name in linear:
             arr = np.ascontiguousarray(arr.T)

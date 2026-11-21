@@ -25,6 +25,7 @@ import torch
 
 from ..helix import HelixLM, _rope_embed
 from ..llama import LlamaLM
+from ..lowbit import Int4WeightLinear, Int8WeightLinear, _WeightOnlyLinear
 from .graph_helix import (HelixGraph, _unsupported, build_helix_graph,
                           flat_helix_weights, window_mask)
 from .graph_llama import (LlamaGraph, build_llama_graph, causal_mask,
@@ -55,7 +56,11 @@ class AetherCausalLM:
             self.num_heads = int(model.num_heads)
             self.num_kv_heads = int(model.num_kv_heads)
             self.head_dim = int(model.head_dim)
-            self.weights = flat_weights(model)
+            # INT8 走图内 linear_i8；INT4 由 flat_weights 反量化成 f32
+            quant = any(isinstance(m, Int8WeightLinear)
+                        for m in model.modules())
+            self.quant = "int8" if quant else None
+            self.weights = flat_weights(model, quant=self.quant)
             self._graphs: Dict[tuple, LlamaGraph] = {}
             return
 
@@ -65,6 +70,11 @@ class AetherCausalLM:
                 raise NotImplementedError(
                     "AetherFlow 图后端暂不支持这些 Helix 附属结构：%s"
                     % "、".join(bad)
+                )
+            if any(isinstance(m, _WeightOnlyLinear) for m in model.modules()):
+                raise NotImplementedError(
+                    "Helix 图暂不支持低比特权重；请用 backend=torch 或先 "
+                    "dequantize_model()"
                 )
             self.kind = "helix"
             self.cfg = None
@@ -122,7 +132,8 @@ class AetherCausalLM:
         key = (batch, seq, kv_len)
         spec = self._graphs.get(key)
         if spec is None:
-            spec = build_llama_graph(self.cfg, batch=batch, seq=seq, kv_len=kv_len)
+            spec = build_llama_graph(self.cfg, batch=batch, seq=seq,
+                                     kv_len=kv_len, quant=self.quant)
             missing = [n for n in spec.weight_names if n not in self.weights]
             if missing:
                 raise RuntimeError("图需要但模型缺少权重: %s" % missing[:5])

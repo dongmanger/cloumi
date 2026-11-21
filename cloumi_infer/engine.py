@@ -269,22 +269,55 @@ class InferenceEngine:
     def bench(self, prompt: str = "你好", max_tokens: int = 64,
               repeats: int = 3, decode_mode: str = "standard",
               gamma: int = 4, early_threshold: float = 0.9) -> dict:
-        """粗粒度性能基准：TTFT / 生成速度（不含预热的第一轮）。"""
+        """粗粒度性能基准：TTFT / 生成速度（不含预热的第一轮）。
+
+        额外报告权重常驻字节与峰值内存；CPU 无统一分配器统计，峰值来自
+        ``tracemalloc``（只覆盖 Python 侧分配），因此带上 ``peak_mem_scope``
+        标明口径，避免把两种数字混着比较。
+        """
+        import tracemalloc
+
         cfg = SamplingConfig(temperature=0.0, rep_penalty=1.0,
                              ban_leading_punct=False, max_tokens=max_tokens,
                              decode_mode=decode_mode, gamma=gamma,
                              early_threshold=early_threshold)
-        self.generate("预热", cfg)
+        backend = getattr(self.model, "model", self.model)
+        try:
+            weight_bytes = sum(p.numel() * p.element_size()
+                               for p in backend.parameters())
+        except AttributeError:
+            weight_bytes = 0
+        use_cuda = (torch.cuda.is_available()
+                    and str(getattr(self, "device", "")).startswith("cuda"))
+        if use_cuda:
+            torch.cuda.reset_peak_memory_stats()
+            scope = "cuda"
+        else:
+            tracemalloc.start()
+            scope = "cpu-tracemalloc"
+
         runs = []
-        for _ in range(repeats):
-            r = self.generate(prompt, cfg)
-            runs.append({"ttft_ms": r.ttft_ms, "total_ms": r.total_ms,
-                         "tokens_per_s": r.tokens_per_s,
-                         "completion_tokens": r.completion_tokens,
-                         "decode_mode": r.decode_mode,
-                         "decode_stats": r.decode_stats})
+        try:
+            self.generate("预热", cfg)
+            for _ in range(repeats):
+                r = self.generate(prompt, cfg)
+                runs.append({"ttft_ms": r.ttft_ms, "total_ms": r.total_ms,
+                             "tokens_per_s": r.tokens_per_s,
+                             "completion_tokens": r.completion_tokens,
+                             "decode_mode": r.decode_mode,
+                             "decode_stats": r.decode_stats})
+        finally:
+            if use_cuda:
+                peak_mb = torch.cuda.max_memory_allocated() / 2 ** 20
+            else:
+                peak_mb = tracemalloc.get_traced_memory()[1] / 2 ** 20
+                tracemalloc.stop()
         return {
             "runs": runs,
             "avg_tokens_per_s": round(
                 sum(r["tokens_per_s"] for r in runs) / max(1, len(runs)), 2),
+            "weight_bytes": weight_bytes,
+            "weight_mib": round(weight_bytes / 2 ** 20, 2),
+            "peak_mem_mb": round(peak_mb, 2),
+            "peak_mem_scope": scope,
         }

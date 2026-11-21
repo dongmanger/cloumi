@@ -37,6 +37,10 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--backend", default="torch",
                    choices=("torch", "aether", "auto"),
                    help="执行后端：torch eager / AetherFlow 图 / auto（有 aetherflow 则用图）")
+    p.add_argument("--quant", default="none",
+                   choices=("none", "int8", "int4", "fp16"),
+                   help="权重量化：int8/int4 为逐通道对称 weight-only（省权重内存，"
+                        "不省算力）；fp16 仅 LlamaLM + CUDA")
 
 
 def _add_sampling_args(p: argparse.ArgumentParser) -> None:
@@ -159,6 +163,33 @@ def _maybe_aether(model, backend: str):
     return wrapped
 
 
+def _apply_quant(model, quant: str):
+    """按 ``--quant`` 就地量化，返回 (model, stats)；none 时 stats 为 None。"""
+    if quant in (None, "", "none"):
+        return model, None
+    if quant == "fp16":
+        if not hasattr(model, "to_half"):
+            raise ValueError("%s 不支持 fp16（仅 LlamaLM 提供 to_half）"
+                             % type(model).__name__)
+        model.to_half()
+        print("[quant] fp16：全部参数转 half（需 CUDA）",
+              file=sys.stderr, flush=True)
+        return model, {"quant": "fp16", "replaced": 0}
+
+    from .lowbit import quantize_model
+    bits = 8 if quant == "int8" else 4
+    stats = quantize_model(model, bits=bits)
+    if not stats["replaced"]:
+        raise ValueError("没有可量化的 nn.Linear：模型结构不支持 --quant %s"
+                         % quant)
+    stats["quant"] = quant
+    print("[quant] %s：替换 %d 个线性层，权重 %.1f MiB -> %.1f MiB"
+          % (quant, stats["replaced"], stats["float_bytes"] / 2 ** 20,
+             stats["weight_bytes"] / 2 ** 20),
+          file=sys.stderr, flush=True)
+    return model, stats
+
+
 def _load(args) -> tuple[LoadedModel, InferenceEngine]:
     device = _resolve_device(args.device)
     arch = getattr(args, "arch", "auto")
@@ -181,6 +212,8 @@ def _load(args) -> tuple[LoadedModel, InferenceEngine]:
         extra = tuple((loaded.meta or {}).get("extra_chars") or ())
         vocab = ensure_kernifer_vocab(loaded, extra_chars=extra)
         vocab_size = vocab.size()
+    loaded.model, _ = _apply_quant(loaded.model,
+                                   getattr(args, "quant", "none"))
     n_params = sum(p.numel() for p in loaded.model.parameters())
     print(f"[cloumi-infer] {os.path.basename(str(loaded.path))} "
           f"params={n_params:,} vocab={vocab_size} device={device}",

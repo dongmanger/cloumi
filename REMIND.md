@@ -330,3 +330,24 @@ onnxruntime）。本机仍无 CUDA，CUDA 路径测试需 `skipif`。
   `supports_batched_decode` 自动串行（`stats["serial"]=True`），不做静默降级。
   新增 `tests/test_scheduler.py` 5 条（批/单一致、动态增删取消无泄漏、抢占、
   分页跨块读写、块耗尽抛错）。全量 92 passed, 3 skipped。
+- 2026-11-21：**M5 低比特量化** —— `lowbit.py`：`Int8WeightLinear`
+  （int8 `[out,in]` + f32 `[out]` scale）、`Int4WeightLinear`（uint8 打包
+  `[out,ceil(in/2)]`，低 4 位在前、值=nibble-8，与 `quantize.py` 同一套编码）、
+  `from_float` / `quantize_model` / `dequantize_model` / `quantized_modules`。
+  默认跳过 `tok_emb/out_head/lm_head/ln_final/norm`（词表两端敏感，且
+  tie_word_embeddings 时 out_head 与 tok_emb 共享 Parameter，量化会互相污染）。
+  只省权重常驻内存与读带宽，**不省算力**（forward 里反量化后走普通 F.linear）。
+  - AetherFlow：`flat_weights(model, quant=)` 对 INT8 喂 `.q`(i8 `[in,out]`) +
+    `.scale`([out])，`graph_llama.build_llama_graph(quant="int8")` 改走
+    `linear_i8`；INT4 由宿主侧反量化成 f32 后仍走 matmul（图结构不变）。
+    Helix 图遇到低比特权重显式 `NotImplementedError`（不做静默降级）。
+  - CLI：`--quant {none,int8,int4,fp16}`（chat/generate/bench；serve 未加）。
+    `fp16` 走 `LlamaLM.to_half`（仅 CUDA）。量化后 aether 后端会读到 i8 权重，
+    与 torch 反量化路径逐位对齐（`test_aether_int8_matches_torch`）。
+  - `engine.bench` 新增 `weight_bytes/weight_mib/peak_mem_mb/peak_mem_scope`；
+    CPU 无统一分配器统计，峰值用 `tracemalloc`（**只覆盖 Python 侧分配**，
+    数值偏小，必须看 scope 再横向比较），CUDA 用
+    `torch.cuda.max_memory_allocated()`。
+  - 新增 `tests/test_lowbit.py` 8 条（int8/int4 误差界、奇数 in_features
+    补齐、skip 词表两端、Llama 端到端 <5e-2、反量化还原、fp16 [CUDA skip]、
+    aether int8 对拍）。全量 100 passed, 4 skipped。
