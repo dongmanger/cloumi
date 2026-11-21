@@ -150,3 +150,71 @@ def test_stream_text_matches_non_stream():
     streamed = "".join(x for x in eng.generate("hello", cfg, stream=True)
                        if isinstance(x, str))
     assert streamed == eng.generate("hello", cfg).text
+
+
+def test_qk_norm_paths_consistent():
+    """Qwen3 风格 per-head q/k RMSNorm：forward / prefill / step 三路一致。"""
+    m = _model(qk_norm=True)
+    assert m.layers[0].attn.q_norm is not None
+    ids = torch.tensor([[SOS, 5, 6, 7, 8]])
+    with torch.no_grad():
+        full = m(ids)[0]
+        caches = m.create_cache(batch=1, device="cpu")
+        pre = m.prefill(ids, caches)
+        inc_caches = m.create_cache(batch=1, device="cpu")
+        inc = torch.stack([m.step(torch.tensor([t]), inc_caches)[0]
+                           for t in ids[0].tolist()])
+    assert_close(pre[0], full[-1], atol=1e-5, rtol=1e-4)
+    assert_close(inc[-1], full[-1], atol=1e-5, rtol=1e-4)
+    # 关掉 qk_norm 应改变输出（证明该分支确实生效）
+    plain = _model()
+    plain.load_state_dict(m.state_dict(), strict=False)
+    with torch.no_grad():
+        assert not torch.allclose(plain(ids)[0, -1], full[-1], atol=1e-3)
+
+
+def test_sliding_window_mask_shape():
+    """滑动窗口：每个 query 只可见最近 window 个 key（含自身）。"""
+    import torch.nn.functional as F
+
+    m = _model(sliding_window=3)
+    ids = torch.tensor([[SOS, 5, 6, 7, 8, 9]])
+    captured = {}
+    orig = F.scaled_dot_product_attention
+
+    def fake(q, k, v, attn_mask=None, **kw):
+        captured["mask"] = attn_mask
+        return orig(q, k, v, attn_mask=attn_mask, **kw)
+
+    F.scaled_dot_product_attention = fake
+    try:
+        with torch.no_grad():
+            m(ids)
+    finally:
+        F.scaled_dot_product_attention = orig
+    mask = captured["mask"][0, 0]                    # [S, kv_len]
+    assert mask.shape == (6, 6)
+    visible = mask.sum(dim=1).tolist()
+    assert visible == [1, 2, 3, 3, 3, 3]
+
+    # window >= 序列长度时退化回纯因果（与不设窗口逐位一致）
+    long_win = _model(sliding_window=16)
+    plain = _model()
+    plain.load_state_dict(long_win.state_dict())
+    with torch.no_grad():
+        assert_close(long_win(ids)[0], plain(ids)[0], atol=1e-6, rtol=1e-5)
+
+
+def test_map_hf_state_dict_qk_norm():
+    """HF 的 self_attn.q_norm / k_norm 映射到内部 attn.q_norm / k_norm。"""
+    from cloumi_infer.hf_loader import map_hf_state_dict
+
+    state = {
+        "model.layers.0.self_attn.q_norm.weight": torch.ones(8),
+        "model.layers.0.self_attn.k_norm.weight": torch.ones(8),
+        "model.layers.0.self_attn.q_proj.weight": torch.ones(32, 32),
+    }
+    mapped, skipped, unexpected = map_hf_state_dict(state)
+    assert "layers.0.attn.q_norm.weight" in mapped
+    assert "layers.0.attn.k_norm.weight" in mapped
+    assert not skipped and not unexpected

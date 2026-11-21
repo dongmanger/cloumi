@@ -31,6 +31,9 @@ _HF_LAYER = {
     "self_attn.k_proj": "attn.k_proj",
     "self_attn.v_proj": "attn.v_proj",
     "self_attn.o_proj": "attn.o_proj",
+    # Qwen3：per-head q/k RMSNorm
+    "self_attn.q_norm": "attn.q_norm",
+    "self_attn.k_norm": "attn.k_norm",
     "input_layernorm": "ln1",
     "post_attention_layernorm": "ln2",
     "mlp.gate_proj": "mlp.gate",
@@ -135,6 +138,9 @@ def load_hf_model(path: str, dtype: str = "float32", device: str = "cpu"):
     state, skipped, unexpected = map_hf_state_dict(state)
     if unexpected:
         raise RuntimeError(f"HF 权重存在无法映射的字段: {unexpected[:5]}")
+    # Qwen3 的 config.json 没有 qk_norm 开关，靠权重里是否存在 q_norm/k_norm 判定
+    if any(k.endswith(("attn.q_norm.weight", "attn.k_norm.weight")) for k in state):
+        cfg.qk_norm = True
 
     model = LlamaLM(cfg)
     target = _resolve_dtype(dtype, state)

@@ -49,6 +49,11 @@ class AetherCausalLM:
 
         if isinstance(model, LlamaLM):
             self.kind = "llama"
+            if getattr(model.config, "qk_norm", False) or \
+                    getattr(model.config, "sliding_window", None):
+                raise NotImplementedError(
+                    "AetherFlow 图后端暂不支持 qk_norm / sliding_window"
+                    "（Qwen3 与滑动窗口模型请用 torch 后端）")
             self.cfg = model.config
             self.vocab_size = int(model.vocab_size)
             self.hidden_size = int(model.hidden_size)

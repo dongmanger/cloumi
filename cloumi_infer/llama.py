@@ -50,6 +50,10 @@ class LlamaConfig:
     attention_bias: bool = False
     mlp_bias: bool = False
     hidden_act: str = "silu"
+    # Qwen3 等模型对每个 head 的 q/k 再做一次 RMSNorm（权重 self_attn.q_norm/k_norm）
+    qk_norm: bool = False
+    # Mistral / Qwen2 的滑动窗口注意力；None 表示全注意力
+    sliding_window: Optional[int] = None
     architectures: tuple = ()
 
     def __post_init__(self):
@@ -66,6 +70,8 @@ class LlamaConfig:
             self.architectures = tuple(self.architectures)
         if self.rope_scaling == {}:
             self.rope_scaling = None
+        if self.sliding_window is not None and int(self.sliding_window) <= 0:
+            self.sliding_window = None
 
     # ---------------------------------------------------------------- 加载
 
@@ -205,6 +211,11 @@ class LlamaAttention(nn.Module):
         self.k_proj = nn.Linear(config.hidden_size, self.num_kv_heads * self.head_dim, bias=bias)
         self.v_proj = nn.Linear(config.hidden_size, self.num_kv_heads * self.head_dim, bias=bias)
         self.o_proj = nn.Linear(self.num_heads * self.head_dim, config.hidden_size, bias=bias)
+        # Qwen3：q/k 先过 per-head RMSNorm 再进 RoPE（权重名 self_attn.q_norm/k_norm）
+        self.q_norm = RMSNorm(self.head_dim, config.rms_norm_eps) if config.qk_norm else None
+        self.k_norm = RMSNorm(self.head_dim, config.rms_norm_eps) if config.qk_norm else None
+        self.sliding_window = (None if config.sliding_window is None
+                               else int(config.sliding_window))
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
                 cache: Optional[dict] = None) -> torch.Tensor:
@@ -212,6 +223,9 @@ class LlamaAttention(nn.Module):
         q = self.q_proj(x).view(B, S, self.num_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(x).view(B, S, self.num_kv_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(x).view(B, S, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
         q = apply_rotary(q, cos, sin)
         k = apply_rotary(k, cos, sin)
 
@@ -241,27 +255,29 @@ class LlamaAttention(nn.Module):
         # 因果边界：query i 可看 kv 索引 <= kv_len - S + i。
         # 连续批处理时各序列有效长度不同：cache["mask"]（[B, kv_len] bool，
         # True=有效）屏蔽左侧 padding，保证与单条解码逐位一致。
+        # 滑动窗口（Mistral / Qwen2）再限制下界：可见绝对位置 >= pos - W + 1。
         kv_mask = None if cache is None else cache.get("mask")
+        window = self.sliding_window
+        need_win = window is not None and kv_len > S and kv_len > window
         attn_mask = None
-        if kv_mask is not None:
-            kv_mask = kv_mask.to(torch.bool)
-            if kv_mask.shape[1] < kv_len:      # 新 token 恒有效，右补 True
-                pad = torch.ones(kv_mask.shape[0], kv_len - kv_mask.shape[1],
-                                 dtype=torch.bool, device=kv_mask.device)
-                kv_mask = torch.cat([kv_mask, pad], dim=1)
-            attn_mask = kv_mask[:, None, None, :]
-            if S > 1:
-                qi = torch.arange(S, device=x.device)
-                kj = torch.arange(kv_len, device=x.device)
-                causal = kj.unsqueeze(0) <= (kv_len - S + qi).unsqueeze(1)
-                attn_mask = attn_mask & causal.view(1, 1, S, kv_len)
-        elif S > 1:
-            # S == 1（增量解码）无需 mask；S > 1 时显式构造因果掩码，
-            # 使从非空 cache 续算分块 prefill 也正确（is_causal 只覆盖空 cache）。
+        if kv_mask is not None or S > 1 or need_win:
             qi = torch.arange(S, device=x.device)
             kj = torch.arange(kv_len, device=x.device)
-            attn_mask = (kj.unsqueeze(0) <= (kv_len - S + qi).unsqueeze(1))
-            attn_mask = attn_mask.view(1, 1, S, kv_len)
+            pos_q = (kv_len - S) + qi
+            mask2d = kj.unsqueeze(0) <= pos_q.unsqueeze(1)          # [S, kv_len]
+            if window is not None:
+                lower = pos_q - int(window) + 1
+                mask2d = mask2d & (kj.unsqueeze(0) >= lower.unsqueeze(1))
+            if kv_mask is not None:
+                kv_mask = kv_mask.to(torch.bool)
+                if kv_mask.shape[1] < kv_len:      # 新 token 恒有效，右补 True
+                    pad = torch.ones(kv_mask.shape[0], kv_len - kv_mask.shape[1],
+                                     dtype=torch.bool, device=kv_mask.device)
+                    kv_mask = torch.cat([kv_mask, pad], dim=1)
+                mask2d = mask2d.unsqueeze(0) & kv_mask[:, None, :]
+                attn_mask = mask2d.unsqueeze(1)
+            else:
+                attn_mask = mask2d.view(1, 1, S, kv_len)
 
         out = F.scaled_dot_product_attention(
             q, k, v, attn_mask=attn_mask, is_causal=False,
