@@ -7,8 +7,9 @@
     step(tok [B], caches)              -> logits [B,V]
     forward(ids [B,T])                 -> logits [B,T,V]
 
-`prefill` 是**可选能力**：Helix 的 SSM 状态无法从一次全量 forward 里导出，
-因此保持逐 token 回退；Llama 走真正的整段前向。
+`prefill` 是**可选能力**：Llama 走整段前向；Helix 在有状态附属模块（memory /
+msm / moe / neuromod / engram / delta / frozen_state）时自动回退逐 token，
+其余配置下用并行 prefill 并导出 SSM 终态与窗口 KV。
 """
 
 from __future__ import annotations

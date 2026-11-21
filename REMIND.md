@@ -412,8 +412,8 @@ onnxruntime）。本机仍无 CUDA，CUDA 路径测试需 `skipif`。
       prompt 的 prefill token 也耗时但只计 completion（约 35 次前向产出 32 token，
       效率 91%）以及每 token 的采样/切片 Python 开销 —— **文本解码不是瓶颈**，
       见下方微基准实测；
-    - prefill（逐 token 喂）4/32/128 token 均约 145 tok/s —— Helix 没有并行
-      prefill，`prefill` 只是 step 的循环封装；
+    - prefill（逐 token 喂）4/32/128 token 均约 145 tok/s —— 当时 Helix 没有并行
+      prefill，`prefill` 只是 step 的循环封装（并行 prefill 已随后落地，见文末记录）；
     - 量化：fp32 24.05 MiB → int8 11.68 MiB（-51%）/ 90.2 tok/s；
       int4 9.61 MiB（-60%）/ 42.4 tok/s（`replaced=56, skipped=['out_head']`）。
       CPU 上反量化开销大于带宽收益，**int8 已是当前 CPU 的最优点，int4 不建议**；
@@ -443,5 +443,27 @@ onnxruntime）。本机仍无 CUDA，CUDA 路径测试需 `skipif`。
   字节级词表（ByteVocab / HFBPEVocab）按 UTF-8 边界保留残尾字节，跨 token
   的多字节字符不会出 `�`；等价性由 `test_incremental_decoder_matches_full_decode`
   与 `test_stream_text_matches_non_stream` 覆盖（107 passed, 4 skipped）。
+- 2026-11-21：**Helix 并行 prefill**（`helix.py`）—— `HelixLM.prefill(ids, caches)`
+  一次前向算完整段：SSM 走分块 scan、窗口注意力按 `pos0` 偏移做 RoPE 并拼上
+  cache 里最近 W-1 个历史 K/V，结束后把 SSM 终态与最近 W 个窗口 KV 写回 caches，
+  因此**后续 step 与纯逐 token 路径等价**（容差级）。
+  - 正确性关键点（勿改动）：
+    1) `_ssm_chunked_scan` 的 pad 步必须把 `dt` 置 0，否则导出的 `h_T` 多衰减
+       pad 次；`return_state=True` 返回块间递推的最终状态 `h_cur`；
+    2) 窗口带状 mask 必须用**绝对位置** `pos0 + t-(W-1)+d >= 0`，分块续算时
+       cache 槽位与 RoPE 都按绝对位置对齐（`_window_attn(pos0=, past_k=, past_v=)`）；
+    3) 分块 prefill 需要 `_ssm_chunked_scan(..., h0=)` 与 `HelixSSM.forward(h0=)`
+       从缓存状态续算；`fused`/`ckpt` 分支在 `h0`/`return_state` 时跳过。
+  - 自动回退：`_can_parallel_prefill()` 为假（engram / 全局 neuromod / memory /
+    msm / moe / delta / frozen_state / 关闭 SSM 或窗口）时退回逐 token step，
+    语义不变；`model_base.prefill_logits` 无需改动即可受益。
+  - 实测（`nucleus_helix_zh_base.pt`，CPU 4 threads）：逐 token vs 并行
+    32 = 200→13 ms（15.2x）/ 128 = 690→20 ms（34.6x）/ 512 = 2945→43 ms（67.8x），
+    max|Δlogit| ≤ 1.5e-6。引擎端到端（生成 32 token，5 轮取最小）：
+    prompt 2/12/32/96/256 token = 0.99x / 1.29x / 1.77x / 3.13x / 6.86x，
+    输出文本逐位相同（短 prompt 无回归，收益随 prompt 线性增长）。
+  - 新增 `tests/test_optimizations.py` 4 条：prefill 与 step 的 logits/cache 对拍、
+    prefill 后继续 step、跨块分块 prefill（总长 > window）、有状态模块回退。
+    全量 111 passed, 4 skipped。
 - 下一步（可选）：PagedKVCache 真正接入 attention、Helix 附属结构的图后端覆盖、
   CUDA 真机跑 `scripts/verify_aetherflow_cuda.py` 与 `CLOUMI_COMPILE=1` 基准。

@@ -181,7 +181,8 @@ def _frozen_state(h, bits=8):
     return B.fake_quantize(h, bits)
 
 
-def _ssm_chunked_scan(x, Bv, Cv, dt, a, Dv, chunk=16, frozen_state=False, state_bits=8):
+def _ssm_chunked_scan(x, Bv, Cv, dt, a, Dv, chunk=16, frozen_state=False, state_bits=8,
+                      return_state=False, h0=None):
     """分块 scan：块内 log-space 前缀和 + 块间递归，数值稳定（支持任意长 T）。
 
     块内只累积 chunk 步（cumlog 有界），块间递归用 exp 直接乘（下溢到 0 是正确
@@ -207,6 +208,8 @@ def _ssm_chunked_scan(x, Bv, Cv, dt, a, Dv, chunk=16, frozen_state=False, state_
         Bv = B.F.pad(Bv, (0, 0, 0, pad))
         Cv = B.F.pad(Cv, (0, 0, 0, pad))
         dt = B.F.pad(dt, (0, 0, 0, pad))
+        # pad 步不衰减也不写入：否则导出的 h_T 会多衰减 pad 次，与逐 token step 不一致
+        dt[:, T:, :] = 0.0
     Tp = C * L
 
     logA = dt * a                                            # [B,Tp,D]
@@ -237,6 +240,8 @@ def _ssm_chunked_scan(x, Bv, Cv, dt, a, Dv, chunk=16, frozen_state=False, state_
     h_end = safe_in[:, :, -1, :].unsqueeze(-1) * S_end       # [B,C,D,N] 每块终点状态
 
     h_cur = B.torch.zeros(B_, D, N, device=x.device, dtype=x.dtype)
+    if h0 is not None:
+        h_cur = h0                                           # 分块 prefill：从缓存状态续算
     H_list = [h_cur]
     for c in range(C):
         h_cur = A_chunk[:, c].unsqueeze(-1) * h_cur + h_end[:, c]
@@ -249,10 +254,13 @@ def _ssm_chunked_scan(x, Bv, Cv, dt, a, Dv, chunk=16, frozen_state=False, state_
     y2 = safe_in * B.torch.einsum("bcln,bcdn->bcld", Cv, H)  # [B,C,L,D]
 
     y = y1 + y2 + Dv * xb                                    # [B,C,L,D]
-    return y.reshape(B_, Tp, D)[:, :T, :]
+    y = y.reshape(B_, Tp, D)[:, :T, :]
+    if return_state:
+        return y, h_cur                                      # h_T: [B,D,N]
+    return y
 
 
-def _delta_scan(x, k, v, q, w, a, Dv):
+def _delta_scan(x, k, v, q, w, a, Dv, return_state=False, h0=None):
     """串行 delta rule（正确优先，未并行化）：状态可「主动编辑」而非纯衰减。
 
     递推（每通道 d 独立，key/value/query 跨通道共享 [B,T,N]）：
@@ -267,6 +275,8 @@ def _delta_scan(x, k, v, q, w, a, Dv):
     B_, T, D = x.shape
     N = k.shape[-1]
     h = B.torch.zeros(B_, D, N, device=x.device, dtype=x.dtype)
+    if h0 is not None:
+        h = h0                                           # 分块 prefill：从缓存状态续算
     ys = []
     for t in range(T):
         kt = k[:, t]                                     # [B,N] 已单位化
@@ -278,7 +288,10 @@ def _delta_scan(x, k, v, q, w, a, Dv):
         erase = proj[:, :, None] * kt[:, None, :]        # [B,D,N]
         h = wt[:, :, None] * (h - at[:, :, None] * erase) + at[:, :, None] * vt[:, None, :]
         ys.append((h * qt[:, None, :]).sum(-1) + Dv * x[:, t])
-    return B.torch.stack(ys, dim=1)                       # [B,T,D]
+    y = B.torch.stack(ys, dim=1)                          # [B,T,D]
+    if return_state:
+        return y, h
+    return y
 
 
 class HelixSSM(B.nn.Module):
@@ -328,7 +341,7 @@ class HelixSSM(B.nn.Module):
                 self.dt_proj.bias.copy_(B.torch.log(B.torch.exp(dt_init) - 1.0))
         self.D = B.nn.Parameter(B.torch.ones(d_inner))
 
-    def forward(self, x):
+    def forward(self, x, return_state=False, h0=None):
         B_, T, D = x.shape
         N = self.d_state
         S = self.n_scales
@@ -344,7 +357,7 @@ class HelixSSM(B.nn.Module):
         if self.delta:
             k = B.F.normalize(Bv, dim=-1)            # key 单位化 [B,T,N]
             w = B.torch.sigmoid(self.w_proj(x))      # 遗忘门 [B,T,D]
-            return _delta_scan(x, k, Cv, Cv, w, dt, self.D)
+            return _delta_scan(x, k, Cv, Cv, w, dt, self.D, return_state, h0)
 
         A = -B.torch.exp(self.A_log)                 # [S] 负标量
         # 把 D 个通道大致均分到 S 个尺度，每个尺度一个衰减标量
@@ -355,21 +368,22 @@ class HelixSSM(B.nn.Module):
         # 训练/推理同构。GPU 实现序列上限 MAX_T=128（训练 max_seq=32 足够），
         # 超出或非 float32 时回退到分块 scan。
         # CUDA 上先确认 GPU 融合算子可用（csrc/ssm_gpu.hip 存在），避免 JIT 失败；
-        # CPU 走 csrc/ssm_fused.cpp，不受影响。
-        if (self.use_fused and x.dtype == B.torch.float32 and T <= 128
-                and (not x.is_cuda or ssm_cuda_fastpath())):
+        # CPU 走 csrc/ssm_fused.cpp，不受影响。fused 不导出终态，prefill 时绕开。
+        if (self.use_fused and not return_state and h0 is None and x.dtype == B.torch.float32
+                and T <= 128 and (not x.is_cuda or ssm_cuda_fastpath())):
             return ssm_fused(x, Bv, Cv, dt, a, self.D)
         # 训练时用 recomputation（activation checkpointing）：forward 不存储 [B,T,D,N]
         # 中间态（显存大头），backward 重算。这是 Mamba 官方省显存技巧（Mamba 论文 §3.3.2），
         # 把 SSM 层的激活显存从 O(B·T·D·N) 降到 O(B·T·D)；数值上精确（重算非近似）。
-        if self.use_ckpt and self.training:
+        if self.use_ckpt and self.training and not return_state and h0 is None:
             return B.torch.utils.checkpoint.checkpoint(
                 _ssm_chunked_scan, x, Bv, Cv, dt, a, self.D, self.chunk,
                 self.frozen_state, self.state_bits, use_reentrant=False)
         # 分块 scan（块内 log-space 前缀和 + 块间递归）：数值稳定，支持任意长 T，
         # 避免全局前缀和依赖 clamp 硬截断在长序列下引入的系统性误差。
         return _ssm_chunked_scan(x, Bv, Cv, dt, a, self.D, self.chunk,
-                                 self.frozen_state, self.state_bits)
+                                 self.frozen_state, self.state_bits,
+                                 return_state=return_state, h0=h0)
 
     def step(self, x, h):
         """单 token 递推一步（增量解码）：复用上一时刻状态 h，不重算整段序列。
@@ -749,7 +763,11 @@ class HelixBlock(B.nn.Module):
         self.mod_scale = NeuromodScale(embed) if use_neuromod else None
         self.dropout = B.nn.Dropout(dropout)
 
-    def _window_attn(self, x):
+    def _window_attn(self, x, pos0=0, return_kv=False, past_k=None, past_v=None):
+        """整段窗口注意力。pos0 为 x 首 token 的绝对位置（分块 prefill 续算用）；
+        return_kv=True 时返回 (out, k, v)，k/v 为 [B,H,T,hd] 已旋转，供 cache 导出。
+        past_k/past_v 为已缓存的最近窗口 K/V（[B,H,W,hd]，含 GQA 展开与 RoPE），
+        分块 prefill 时拼在左侧参与带状注意力，保证跨块上下文可见。"""
         B_, T, D = x.shape
         H, KH, hd = self.n_heads, self.kv_heads, self.head_dim
         if self.qkv_rank > 0:
@@ -772,32 +790,42 @@ class HelixBlock(B.nn.Module):
         v = v.transpose(1, 2)                        # [B,H,T,hd]
         # RoPE：q/k 按各自绝对位置旋转，q·k 只依赖相对位置（O(T·hd)，线性）
         if self.use_rope:
-            pos = B.torch.arange(T, device=x.device)
+            pos = B.torch.arange(pos0, pos0 + T, device=x.device)
             cos, sin = _rope_embed(pos, hd, self.rope_theta, x.device, x.dtype)
             q = _apply_rotary(q, cos, sin)
             k = _apply_rotary(k, cos, sin)
         W = self.window
         # 融合窗口注意力（HIP）：不物化 k_band/v_band，O(T·W)。条件不满足时回退 unfold。
-        if (self.fuse_window and x.is_cuda and window_cuda_fastpath()
+        if (self.fuse_window and not return_kv and x.is_cuda and window_cuda_fastpath()
                 and x.dtype == B.torch.float32 and hd <= 128 and W <= 64):
             out = window_attn_fused(q, k, v, W, hd ** -0.5)   # [B,H,T,hd]
             return out.transpose(1, 2).reshape(B_, T, D)
         # SwiftWindow：构造带状 K/V，scores 为 [B,H,T,W]（O(T·W)，非 O(T²)）
         # 保持线性/窗口复杂度是本框架核心设计目标，不能用 O(T²) 全注意力替代。
-        k_pad = B.F.pad(k, (0, 0, W - 1, 0))         # [B,H,T+W-1,hd]
+        # 分块 prefill 时左侧拼上缓存的 W-1 个历史 K/V（绝对值 < 0 的占位由掩码剔除）
+        k_new, v_new = k, v                          # 本块新增 K/V（供 cache 导出）
+        P = 0
+        if past_k is not None and W > 1:
+            k = B.torch.cat([past_k[:, :, -(W - 1):], k], dim=2)
+            v = B.torch.cat([past_v[:, :, -(W - 1):], v], dim=2)
+            P = W - 1
+        k_pad = B.F.pad(k, (0, 0, W - 1, 0))         # [B,H,P+T+W-1,hd]
         v_pad = B.F.pad(v, (0, 0, W - 1, 0))
-        k_band = k_pad.unfold(2, W, 1)               # [B,H,T,hd,W]
-        v_band = v_pad.unfold(2, W, 1)               # [B,H,T,hd,W]
+        k_band = k_pad.unfold(2, W, 1)[:, :, P:P + T]   # [B,H,T,hd,W]
+        v_band = v_pad.unfold(2, W, 1)[:, :, P:P + T]
         scale = hd ** -0.5
         scores = B.torch.einsum("bhtd,bhtdw->bhtw", q, k_band) * scale   # [B,H,T,W]
-        # 因果掩码：key 位置 s = t-(W-1)+d，有效 s >= 0
+        # 因果掩码：key 绝对位置 s = pos0 + t-(W-1)+d，有效 s >= 0
         d_idx = B.torch.arange(W, device=x.device)
         t_idx = B.torch.arange(T, device=x.device)
-        valid = (t_idx[:, None] - (W - 1) + d_idx[None, :]) >= 0   # [T,W]
+        valid = (pos0 + t_idx[:, None] - (W - 1) + d_idx[None, :]) >= 0   # [T,W]
         scores = scores.masked_fill(~valid[None, None, :, :], float("-inf"))
         attn = B.F.softmax(scores, dim=-1)           # [B,H,T,W]
         out = B.torch.einsum("bhtw,bhtdw->bthd", attn, v_band)   # [B,T,H,hd]
-        return out.reshape(B_, T, D)
+        out = out.reshape(B_, T, D)
+        if return_kv:
+            return out, k_new, v_new
+        return out
 
     def _window_attn_step(self, x, k_cache, v_cache, pos):
         """单 token 窗口注意力（增量解码）：只对缓存中最近 window 个 K/V 做因果 softmax。
@@ -883,6 +911,47 @@ class HelixBlock(B.nn.Module):
             # 逐 token 新奇度替换 ACh 维 -> 调制在 token 维有差异，不会被权重吸收
             nov = token_novelty(res) if mod is not None else None
             out = self.mod_scale(out, mod, nov)
+        return res + out
+
+    def prefill(self, x, cache):
+        """整段前向（并行 prefill）：返回整段隐状态，并把 SSM 终态与窗口 KV 写入 cache。
+
+        仅当本层不启用有状态附属模块（memory/msm/moe/neuromod）时可用，
+        否则由 HelixLM.prefill 回退逐 token。分块 prefill 时 cache['pos']
+        给出当前绝对位置，窗口 RoPE 与 cache 槽位都按绝对位置对齐。
+        """
+        res = x
+        x = self.ln(x)
+        if self.use_hadamard:
+            x_in = self.mix_x(x)
+            z = self.mix_z(x)
+        else:
+            xz = self.in_proj(x)                     # [B,T,2*d_inner]
+            x_in, z = xz.chunk(2, dim=-1)
+        pos0 = cache["pos"]
+        past_k = cache["k"] if pos0 > 0 else None
+        past_v = cache["v"] if pos0 > 0 else None
+        y_global, h_new = self.ssm(x_in, return_state=True,
+                                   h0=cache["ssm"] if pos0 > 0 else None)   # h_new: [B,D,N]
+        y_local, k_new, v_new = self._window_attn(
+            x_in, pos0=pos0, return_kv=True,
+            past_k=past_k, past_v=past_v)                        # 各 [B,H,T,hd]
+        out = (y_global + y_local) * B.F.silu(z)
+        if self.use_route_gate:
+            out = out * self.route_gate(x)
+        if self.use_rwkv_cm:
+            r = B.torch.sigmoid(self.cm_r(out))
+            k = self.cm_k(out)
+            v = self.cm_v(out)
+            out = r * (v * B.F.relu(k) ** 2)
+        out = self.out_mix(out) if self.use_hadamard else self.out_proj(out)
+        out = self.dropout(out)
+        # 导出增量解码所需状态：SSM 终态 + 最近 W 个窗口 K/V（不足 W 时保留旧槽位）
+        W = self.window
+        cache["ssm"] = h_new
+        cache["k"] = B.torch.cat([cache["k"], k_new], dim=2)[:, :, -W:]
+        cache["v"] = B.torch.cat([cache["v"], v_new], dim=2)[:, :, -W:]
+        cache["pos"] += x.shape[1]
         return res + out
 
     def step(self, x, cache):
@@ -1107,10 +1176,12 @@ class HelixLM(B.nn.Module):
         for head in self.early_heads.values():
             B.nn.init.normal_(head.weight, std=std)
 
-    def _run_layers(self, x, with_exits, mod=None):
+    def _run_layers(self, x, with_exits, mod=None, caches=None, last_only=False):
         """逐层前向；with_exits=True 时收集每个早退层的 logits。
 
         mod：[4] 或 [B,4] 调质向量；None 时用 self._mod（由 set_neuromod 设置）。
+        caches 非 None 时走并行 prefill：每层用 blk.prefill 并把状态写回 caches；
+        last_only=True 时只对末位 token 做 ln_final + out_head（省 prefill 的输出投影）。
         """
         if mod is None:
             mod = self._mod
@@ -1121,7 +1192,9 @@ class HelixLM(B.nn.Module):
         # activation checkpointing：训练时重算每块前向以省显存（深模型/大 batch 用）
         use_ckpt = self.grad_checkpoint and self.training
 
-        def _block(blk, h):
+        def _block(blk, h, idx):
+            if caches is not None:
+                return blk.prefill(h, caches[idx])
             if use_ckpt:
                 return B.torch.utils.checkpoint.checkpoint(blk, h, mod, use_reentrant=False)
             return blk(h, mod)
@@ -1129,16 +1202,55 @@ class HelixLM(B.nn.Module):
         if self.shared_layers:
             blk = self.layers[0]
             for l in range(1, self.num_layers + 1):
-                h = _block(blk, h)
+                h = _block(blk, h, l - 1)
                 if with_exits and l in self.early_exit_set:
                     exits.append(self.early_heads[str(l)](self.ln_final(h)))
         else:
             for l, blk in enumerate(self.layers, start=1):
-                h = _block(blk, h)
+                h = _block(blk, h, l - 1)
                 if with_exits and l in self.early_exit_set:
                     exits.append(self.early_heads[str(l)](self.ln_final(h)))
+        if last_only:
+            h = h[:, -1:, :]
         h = self.ln_final(h)
         return self.out_head(h), exits
+
+    def _can_parallel_prefill(self):
+        """并行 prefill 的可用条件（不满足则回退逐 token，语义与数值都不变）。
+
+        要求：无 engram / 无全局调质；每层 SSM 与窗口注意力都启用；不启用有状态
+        附属模块（memory / msm / moe / neuromod）；SSM 走衰减路径（delta 的串行
+        递推与 frozen_state 的低比特状态另有语义，保守回退）。
+        """
+        if self.engram is not None or self._mod is not None:
+            return False
+        for blk in self.layers:
+            if not (blk.use_ssm and blk.use_window):
+                return False
+            if blk.memory is not None or blk.msm is not None:
+                return False
+            if blk.use_moe or blk.mod_scale is not None:
+                return False
+            if blk.ssm.delta or blk.ssm.frozen_state:
+                return False
+        return True
+
+    def prefill(self, ids, caches):
+        """整段 prefill：一次前向算出末位 logits [B,V]，并把各层状态写回 caches。
+
+        与逐 token step 的唯一差别是数值舍入（分块 scan vs 单步递推，1e-5 级）；
+        导出 SSM 终态与最近 window 个窗口 KV 后，后续 step 与纯逐 token 路径一致。
+        不满足并行条件时自动回退逐 token，行为与 `prefill_logits` 默认路径相同。
+        """
+        if ids.dim() == 1:
+            ids = ids.unsqueeze(0)
+        if not self._can_parallel_prefill():
+            logits = None
+            for t in range(ids.shape[1]):
+                logits = self.step(ids[:, t], caches)
+            return logits
+        logits, _ = self._run_layers(ids, with_exits=False, caches=caches, last_only=True)
+        return logits[:, -1]
 
     def set_neuromod(self, m):
         """设置当前调质向量（[4] 或 [B,4]）；None 恢复基线状态（不调制）。"""
