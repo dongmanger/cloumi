@@ -35,6 +35,23 @@ def _helix(**kw):
     return HelixLM(**args).eval()
 
 
+def test_backend_env_selection(monkeypatch):
+    """CLOUMI_AETHER_BACKEND：默认 reference，auto 无硬件时回退，显式 cuda 报错。"""
+    from cloumi_infer.aether.model import AetherCausalLM
+
+    w = AetherCausalLM(_helix())
+    monkeypatch.setenv("CLOUMI_AETHER_BACKEND", "reference")
+    assert "reference" in type(w.backend).__name__.lower()
+
+    monkeypatch.setenv("CLOUMI_AETHER_BACKEND", "auto")
+    assert AetherCausalLM(_helix()).backend is not None
+
+    if not torch.cuda.is_available():
+        monkeypatch.setenv("CLOUMI_AETHER_BACKEND", "cuda")
+        with pytest.raises(Exception):
+            AetherCausalLM(_helix()).backend
+
+
 def test_llama_prefill_and_step_match_torch():
     from cloumi_infer.aether.model import AetherCausalLM
 

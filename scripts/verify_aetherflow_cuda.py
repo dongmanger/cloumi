@@ -51,7 +51,7 @@ _HELIX_CASES = {
 }
 
 
-def _probe(af) -> bool:
+def _probe(af, backend_name: str = "cuda") -> bool:
     print("=" * 62)
     print("环境探测")
     print("=" * 62)
@@ -60,6 +60,7 @@ def _probe(af) -> bool:
     print("torch.cuda 可用   :", torch.cuda.is_available())
     if torch.cuda.is_available():
         print("设备              :", torch.cuda.get_device_name(0))
+        print("torch.version.cuda:", torch.version.cuda, " hip:", torch.version.hip)
     print("aetherflow 路径   :", getattr(af, "__file__", "?"))
     try:
         names = af.registered_backends()
@@ -73,7 +74,13 @@ def _probe(af) -> bool:
         print("cupy              : 已安装")
     except Exception:
         print("cupy              : 未安装（CUDA 后端需要它）")
+    if backend_name == "hip":
+        # HIP 后端走 ctypes 直连 amdhip64/hiprtc/hipblas，不需要 torch.cuda/cupy
+        print("HIP 后端依赖      : amdhip64.dll / hiprtc / hipBLAS（AMD HIP SDK）")
+        print("HIP_PATH          :", os.environ.get("HIP_PATH") or "（未设置）")
     print()
+    if backend_name == "hip":
+        return True        # 是否能构造交给 get_backend 报具体原因
     return bool(torch.cuda.is_available())
 
 
@@ -176,6 +183,8 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="验证 AetherFlow 图后端数值一致性")
     parser.add_argument("--cpu-only", action="store_true",
                         help="无 GPU：用 ReferenceBackend vs torch 模型自检")
+    parser.add_argument("--backend", default="cuda", choices=("cuda", "hip"),
+                        help="硬件后端：cuda（NVIDIA）或 hip（AMD ROCm/HIP SDK）")
     parser.add_argument("--structures", default="all",
                         help="Helix 附属结构，逗号分隔：all / baseline / "
                              "hadamard / route_gate / rwkv_cm")
@@ -220,28 +229,36 @@ def main(argv=None) -> int:
         print("=" * 62)
         return 0 if ok else 1
 
-    if not _probe(af):
-        print("[error] torch 看不到 CUDA 设备：请检查驱动与 CUDA 版 torch")
+    backend_name = args.backend
+    if not _probe(af, backend_name):
+        if backend_name == "cuda":
+            print("[error] torch 看不到 CUDA 设备：请检查驱动与 CUDA 版 torch")
+        else:
+            print("[error] HIP 环境不可用：请安装 AMD HIP SDK 并设置 HIP_PATH")
         return 1
 
     try:
-        cuda_backend = af.get_backend("cuda", fallback=False)
+        hw_backend = af.get_backend(backend_name, fallback=False)
     except Exception as exc:
-        print("[error] CUDA 后端构造失败：%r" % (exc,))
-        print("        请确认已安装 cupy（与 CUDA 版本匹配）且设备可用。")
+        print("[error] %s 后端构造失败：%r" % (backend_name.upper(), exc))
+        if backend_name == "cuda":
+            print("        请确认已安装 cupy（与 CUDA 版本匹配）且设备可用。")
+        else:
+            print("        请确认 AMD HIP SDK 已安装（amdhip64 / hiprtc / hipBLAS），"
+                  "且 GPU 架构在支持列表内。")
         return 1
 
-    print("CUDA 后端已就绪：name=%r" % cuda_backend.name)
+    print("%s 后端已就绪：name=%r" % (backend_name.upper(), hw_backend.name))
     print()
 
     try:
-        ok &= _verify_one(af, cuda_backend, "Llama 增量解码对拍",
+        ok &= _verify_one(af, hw_backend, "Llama 增量解码对拍",
                           AetherCausalLM(_llama()), tokens)
         for name, kw in cases.items():
-            ok &= _verify_one(af, cuda_backend, "Helix[%s] 增量解码对拍" % name,
+            ok &= _verify_one(af, hw_backend, "Helix[%s] 增量解码对拍" % name,
                               AetherCausalLM(_helix(**kw)), tokens)
     except af.BackendCapabilityError as exc:
-        print("[FAIL] CUDA 后端能力面不覆盖该图：%s" % exc)
+        print("[FAIL] %s 后端能力面不覆盖该图：%s" % (backend_name.upper(), exc))
         return 1
 
     print("=" * 62)

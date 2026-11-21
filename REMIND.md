@@ -199,11 +199,21 @@ loaded = load_model(path, vocab_path=None, device="cpu")# -> LoadedModel(model, 
     在宿主侧用模型自带 `RotaryEmbedding` 预计算后作为图输入；cache 更新用
     `slice + concat` 左移实现，不引入可变状态。遇到无法等价表达的结构一律
     `NotImplementedError`（见第 31 条），不静默近似。
-37. **分页 KV 仍是独立存储层**：`PagedKVCache(block_size=16)` 只负责块分配 /
-    `block_table` / `gather` / 统计，attention 仍用连续 KV。调度器的 `max_seq`
-    是单序列上限，超限抢占最早序列（丢弃 cache，需要时从头重算），代价是
-    O(已生成长度) 的重算，不是免费的换页。
-38. **batched 只覆盖非流式**：服务端 `BatchRunner` 把窗口内同模型请求聚成一批
+37. **AetherFlow 硬件后端要显式选**：`CLOUMI_AETHER_BACKEND=reference|auto|cuda|hip`
+    （默认 `reference`，与有没有显卡无关；`auto` 按 cuda→hip 探测后回退）。
+    本机是 **AMD Radeon RX 7650 GRE + torch 2.4.1+cpu**：`torch.cuda` 不可用、
+    无 cupy / HIP SDK，所以已注册的 cuda/hip 后端都会构造失败（报找不到
+    `amdhip64.dll`）。AetherFlow 的 hip 后端是 ctypes 直连 amdhip64/hiprtc/
+    hipBLAS，**不依赖 torch 或 cupy**；Windows 上装 AMD HIP SDK 并设 `HIP_PATH`
+    即可，装好后先跑 `python scripts/verify_aetherflow_cuda.py --backend hip`
+    验证数值。注意图后端是宿主逐 token 驱动（每 token 一次图执行 + numpy 边界
+    拷贝），小模型上图开销主导，只有中大规模模型 + GPU 才有明显收益。
+38. **分页 KV 现在有两条路**：默认仍是连续 KV（最快）；`paged=True` 走
+    `PagedCacheList`，KV 只存在块池里、每步 gather 成 `[B,H,L,hd]` 连续视图，
+    模型只上报新增 KV 再 `flush` 落池。gather 本身很便宜（0.6B 上 -1.3%），
+    但分页池按 rid 分配、**无法批内拼装**，调度器会强制串行；`max_seq` 超限
+    仍抢占最早序列（丢弃 cache，需要时从头重算）。
+39. **batched 只覆盖非流式**：服务端 `BatchRunner` 把窗口内同模型请求聚成一批
     调 `generate_batch`（一次返回整段）；SSE `stream=true` 仍逐条
     `generate(stream=True)`。因此 `--batch-mode batched` 对纯流式客户端不提并发，
     但输出与串行逐位一致。

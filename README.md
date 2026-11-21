@@ -158,8 +158,23 @@ cloumi-infer convert --src checkpoints/text_model.pt --dst models/tm --safetenso
 | 后端 | Helix | Llama | 说明 |
 |---|---|---|---|
 | `torch`（默认） | 全部结构 | 全部 | eager 执行，唯一无限制的路径 |
-| `aether` / `auto` | 主骨干 | 全部 | AetherFlow 计算图；Helix 遇到 engram / memory / msm / moe / pfc / hadamard / route_gate / rwkv_cm / neuromod / delta / frozen_state 会**显式报错**，不静默降级 |
+| `aether` / `auto` | 主骨干 + hadamard / route_gate / rwkv_cm | 全部 | AetherFlow 计算图；Helix 遇到 engram / memory / msm / moe / pfc / neuromod / delta / frozen_state / shared_layers 会**显式报错**，不静默降级 |
 | C 内核 | 主骨干 + 附属结构 | 不支持 | `export-c` / `deploy`，面向边缘部署 |
+
+AetherFlow 的设备后端用环境变量选择（默认 `reference`，与是否装了显卡无关）：
+
+| `CLOUMI_AETHER_BACKEND` | 行为 |
+|---|---|
+| `reference`（默认） | numpy 参考实现，任何环境可跑 |
+| `auto` | 按 CUDA → HIP 探测，都没有时回退 reference 并打印原因 |
+| `cuda` | 显式 NVIDIA（需要 cupy），不可用直接报错 |
+| `hip` | 显式 AMD（需要 AMD HIP SDK 的 `amdhip64/hiprtc/hipBLAS`），不可用直接报错 |
+
+```bash
+# AMD 卡：先装 HIP SDK 并设置 HIP_PATH，然后
+set CLOUMI_AETHER_BACKEND=hip
+python scripts/verify_aetherflow_cuda.py --backend hip   # 先验证数值一致
+```
 
 | 量化 | 效果 | 限制 |
 |---|---|---|

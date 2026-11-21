@@ -118,9 +118,27 @@ class AetherCausalLM:
     @property
     def backend(self):
         if self._backend is None:
-            from . import import_af
-            self._backend = import_af().ReferenceBackend()
+            self._backend = self._resolve_backend()
         return self._backend
+
+    def _resolve_backend(self):
+        """按 CLOUMI_AETHER_BACKEND 选后端：reference（默认）/ auto / cuda / hip。
+
+        - reference：numpy 参考实现，任何环境都能跑（默认，行为不变）；
+        - auto：按 aetherflow 的优先级探测 CUDA → HIP，都不可用时回退 reference；
+        - cuda / hip：显式指定，环境不具备时直接报错（不静默退回 CPU）。
+        """
+        import os
+
+        from . import import_af
+
+        af = import_af()
+        name = os.environ.get("CLOUMI_AETHER_BACKEND", "reference").strip().lower()
+        if name in ("", "reference"):
+            return af.ReferenceBackend()
+        if name == "auto":
+            return af.get_backend(fallback=True)
+        return af.get_backend(name, fallback=False)
 
     def _bucket_width(self, need: int) -> int:
         """把需要的 cache 宽度向上取到桶宽，并夹到 max_position。"""
