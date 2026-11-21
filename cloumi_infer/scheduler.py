@@ -4,8 +4,9 @@
 
 1. **只有声明 ``supports_batched_decode`` 的模型才做真批**。Llama 系的
    cache 可以沿 batch 维拼装（位置由 ``cache["pos"]`` 表达，padding 由
-   ``cache["mask"]`` 屏蔽）；Helix 的 SSM 状态带标量 pos，无法批内对齐，
-   因此自动退化为串行（``stats["serial"] = True``）。
+   ``cache["mask"]`` 屏蔽）；Helix 的 SSM 状态大小固定，按 ``batched_decode_kind``
+   走固定状态拼批（``pos`` 张量化后按行传入）。未声明的模型退化为串行
+   （``stats["serial"] = True``）。
 2. **只有 standard 解码可批**。silent-dash / early-rise 是单序列算法，
    ``InferenceEngine.generate_batch`` 直接拒绝。
 3. **超 ``max_seq`` 的序列被抢占**（``finish_reason="preempted"``），
@@ -29,6 +30,7 @@ import torch
 from .engine import GenerationResult
 from .kv_cache import PagedCacheList, PagedKVCache
 from .model_base import prefill_logits
+from .prefix_cache import clone_cache
 from .sampling import EOS, SOS, Sampler, SamplingConfig
 from .tokenizer import IncrementalDecoder
 
@@ -66,7 +68,8 @@ class ContinuousBatcher:
                  prefill_chunk: int = 256, dtype=None,
                  return_steps: bool = False, paged: bool = False,
                  paged_blocks: Optional[int] = None,
-                 paged_block_size: int = 16):
+                 paged_block_size: int = 16,
+                 prefix_cache=None):
         self.model = model
         self.vocab = vocab
         self.vocab_size = int(vocab_size)
@@ -107,6 +110,11 @@ class ContinuousBatcher:
         self._cancelled = set()
         self._lock = threading.Lock()
         self._counter = 0
+        # SSM 状态快照前缀缓存（仅非分页的 SSM 模型；Llama 的 KV 是分页块）
+        self.prefix_cache = (prefix_cache if
+                             (prefix_cache is not None and not self.paged
+                              and getattr(model, "batched_decode_kind", "") == "ssm")
+                             else None)
         self.stats = {
             "added": 0,
             "finished": 0,
@@ -116,6 +124,8 @@ class ContinuousBatcher:
             "max_batch_seen": 0,
             "serial": not self.supports_batch,
             "paged": self.paged,
+            "prefix_hits": 0,
+            "prefix_tokens_saved": 0,
         }
 
     @staticmethod
@@ -243,13 +253,34 @@ class ContinuousBatcher:
     # ------------------------------------------------------------ 预填充
 
     def _prefill(self, s: Sequence) -> None:
+        # gen_ids 初始即 force_prefix（与 engine._stream 的语义一致）
+        tokens = [SOS] + list(s.prompt_ids) + list(s.gen_ids)
+        pc = self.prefix_cache
+        if pc is not None:
+            n, snap, snap_logits = pc.lookup(tokens)
+            if snap is not None:
+                # 快照被 step 原地改写，必须克隆后再交给序列
+                s.cache = clone_cache(snap)
+                s.pos = n
+                self.stats["prefix_hits"] += 1
+                self.stats["prefix_tokens_saved"] += n
+                if n >= len(tokens):
+                    s.logits = snap_logits.clone()
+                    return
+                logits = prefill_logits(
+                    self.model,
+                    torch.tensor([tokens[n:]], dtype=torch.long,
+                                 device=self.device),
+                    s.cache)
+                s.pos = len(tokens)
+                s.logits = logits[0]
+                pc.put(tokens, s.cache, s.logits)
+                return
         if self.paged:
             s.cache = PagedCacheList(self.paged_pool, s.rid, dtype=self._cache_dtype)
         else:
             s.cache = self.model.create_cache(
                 batch=1, device=self.device, dtype=self.dtype)
-        # gen_ids 初始即 force_prefix（与 engine._stream 的语义一致）
-        tokens = [SOS] + list(s.prompt_ids) + list(s.gen_ids)
         logits = None
         for i in range(0, len(tokens), self.prefill_chunk):
             chunk = torch.tensor([tokens[i:i + self.prefill_chunk]],
@@ -258,6 +289,8 @@ class ContinuousBatcher:
             self._flush_paged(s)
         s.pos = len(tokens)
         s.logits = logits[0] if logits is not None else None
+        if pc is not None and s.logits is not None:
+            pc.put(tokens, s.cache, s.logits)
 
     def _flush_paged(self, s: Sequence) -> None:
         """分页模式：把本步新增 KV 写进块池（连续 KV 无需处理）。"""

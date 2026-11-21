@@ -15,6 +15,7 @@ import torch
 from .compile_support import maybe_compile
 from .decode import early_rise_stream, silent_dash_stream
 from .model_base import prefill_logits
+from .prefix_cache import SSMStateCache, clone_cache
 from .sampling import EOS, PAD, SOS, Sampler, SamplingConfig
 from .tokenizer import IncrementalDecoder
 
@@ -96,7 +97,8 @@ class InferenceEngine:
     def __init__(self, model, vocab, device: str = "cpu",
                  vocab_size: Optional[int] = None, draft=None,
                  kv_capacity: Optional[int] = None,
-                 use_graph: Optional[bool] = None):
+                 use_graph: Optional[bool] = None,
+                 prefix_cache_size: Optional[int] = None):
         self.model = model
         if vocab is None:
             # 缺词表时退化到字节词表，保证框架可独立跑通（质量会差，仅兜底）
@@ -136,6 +138,16 @@ class InferenceEngine:
         self.use_graph = bool(use_graph)
         # 最近一次 generate_batch 的调度统计（批大小 / 抢占 / 串行回退）
         self.last_batch_stats: dict = {}
+        # SSM 状态快照前缀缓存：命中即跳过该段 prefill。
+        # Transformer 的 KV 是分页块，需要块级复制，不走这里。
+        if getattr(model, "batched_decode_kind", "") != "ssm":
+            self.prefix_cache = None
+        elif prefix_cache_size is not None and int(prefix_cache_size) <= 0:
+            self.prefix_cache = None
+        else:
+            self.prefix_cache = SSMStateCache(
+                max_entries=16 if prefix_cache_size is None
+                else int(prefix_cache_size))
 
     # ------------------------------------------------------------ 基础
 
@@ -187,10 +199,36 @@ class InferenceEngine:
         模型自带 prefill（如 LlamaLM）时一次前向算完；否则回退逐 token step
         （Helix 的 SSM 状态无法从全量前向导出，只能递推）。
         """
-        tokens = [SOS] + list(ids)
+        return self._prefill_session(session, [SOS] + list(ids))
+
+    def _prefill_session(self, session: Session,
+                         tokens: list[int]) -> torch.Tensor:
+        """把 tokens 喂进 session，返回末位 logits [V]。
+
+        SSM 模型可命中状态快照：整段已缓存时直接返回快照 logits，部分命中
+        只递推剩余 token。快照只适用于动态、单序列 cache（静态 KV / CUDA
+        Graph 的状态在模型内部，无法整份克隆）。
+        """
         tok = torch.tensor([tokens], dtype=torch.long, device=self.device)
+        pc = getattr(self, "prefix_cache", None)
+        usable = (pc is not None and not session.static
+                  and session.graph is None and session.batch == 1)
+        if usable:
+            n, snap, snap_logits = pc.lookup(tokens)
+            if snap is not None:
+                session.caches = clone_cache(snap)
+                if n >= len(tokens):
+                    session.pos = n
+                    return snap_logits.clone()
+                # 命中前缀之后的部分仍需递推
+                logits = prefill_logits(self.model, tok[:, n:], session.caches)
+                session.pos = len(tokens)
+                pc.put(tokens, session.caches, logits[0])
+                return logits[0]
         logits = prefill_logits(self.model, tok, session.caches)
         session.pos += tok.shape[1]
+        if usable:
+            pc.put(tokens, session.caches, logits[0])
         return logits[0]
 
     # ------------------------------------------------------------ 生成
@@ -225,10 +263,7 @@ class InferenceEngine:
         """
         session = self.new_session(
             capacity=self._static_capacity(len(prompt_ids), cfg.max_tokens))
-        ids_t = torch.tensor([list(prompt_ids)], dtype=torch.long,
-                             device=self.device)
-        logits = prefill_logits(self.model, ids_t, session.caches)[0]
-        session.pos += ids_t.shape[1]
+        logits = self._prefill_session(session, list(prompt_ids))
         gen = list(init_gen)
         for _ in range(cfg.max_tokens):
             # PAD/UNK/SOS/越界的屏蔽与重采由 sampler.safe_token 统一实现，
@@ -334,8 +369,9 @@ class InferenceEngine:
         限制（显式，不做隐式降级）：
         - 只支持 standard 解码；silent-dash / early-rise 是单序列算法，
           请逐条调用 generate()；
-        - 模型不支持真批时（Helix 的 SSM 状态带标量 pos）调度器自动串行，
-          结果与逐条 generate 一致，只是并发度不提升（见 last_batch_stats）。
+        - 模型不支持真批时（未声明 ``supports_batched_decode``）调度器自动
+          串行，结果与逐条 generate 一致，只是并发度不提升（见
+          last_batch_stats）。
         - ``paged=True``：KV 存进分页块池（容量可精确核算），代价是每步一次
           gather 拷贝且无法批内拼装（强制串行）。
         """
@@ -352,7 +388,7 @@ class InferenceEngine:
         batcher = ContinuousBatcher(
             self.model, self.vocab, self.vocab_size, device=self.device,
             max_batch=max_batch, max_seq=max_seq, return_steps=return_steps,
-            paged=paged)
+            paged=paged, prefix_cache=getattr(self, "prefix_cache", None))
         rids = []
         for prompt, raw in zip(prompts, cfgs):
             cfg = (raw or SamplingConfig()).normalized()

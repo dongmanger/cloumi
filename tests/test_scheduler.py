@@ -255,3 +255,126 @@ def test_generate_batch_paged_matches_continuous():
     for expect, got in zip(expects, outs):
         assert _tokens(got) == expect
         assert got.completion_tokens == 5
+
+
+# -------------------------------------------------------------- SSM 前缀快照
+
+_LONG = "the quick brown fox"
+
+
+def _helix_engine(prefix_cache_size=None):
+    return InferenceEngine(_helix(), ByteVocab(), device="cpu",
+                           vocab_size=_VOCAB,
+                           prefix_cache_size=prefix_cache_size)
+
+
+def test_prefix_cache_second_request_hits():
+    """同一 prompt 第二次请求命中快照：输出一致，且少 prefill 一段。"""
+    eng = _helix_engine()
+    cfg = _greedy(max_tokens=4, min_gen=4)
+    n_tokens = len([0] + eng.encode(_LONG))     # SOS + 字节
+
+    first = _tokens(eng.generate(_LONG, cfg, return_steps=True))
+    assert eng.prefix_cache.stats()["hits"] == 0
+    second = _tokens(eng.generate(_LONG, cfg, return_steps=True))
+
+    assert second == first
+    assert eng.prefix_cache.stats()["hits"] == 1
+    assert eng.prefix_cache.stats()["saved_tokens"] == n_tokens
+
+
+def test_prefix_cache_extends_shared_prefix():
+    """A 是 B 的前缀时，B 只 prefill 多出来的那段。"""
+    eng = _helix_engine()
+    cfg = _greedy(max_tokens=3, min_gen=3)
+    short = _LONG
+    long_ = _LONG + " jumps"
+    n_short = len([0] + eng.encode(short))
+
+    eng.generate(short, cfg)
+    eng.generate(long_, cfg)
+
+    st = eng.prefix_cache.stats()
+    assert st["hits"] == 1
+    assert st["saved_tokens"] == n_short
+
+
+def test_prefix_cache_clone_isolation():
+    """命中快照后各序列自行 step，快照不被原地改写。"""
+    eng = _helix_engine()
+    prompt = eng.encode(_LONG)
+    cfg = _greedy(max_tokens=4, min_gen=4)
+
+    # 首次 prefill 建立快照，并记录后续两步 logits 作为参照
+    ref = eng.new_session()
+    eng.prefill(ref, prompt)
+    ref_a = ref.step(100)
+    ref_b = ref.step(101)
+
+    # 两条命中快照的会话：走不同 token，互不影响
+    s1 = eng.new_session()
+    eng.prefill(s1, prompt)
+    s2 = eng.new_session()
+    eng.prefill(s2, prompt)
+    assert torch.allclose(s1.step(100), ref_a, atol=1e-5)
+    a2 = s1.step(101)
+    assert torch.allclose(a2, ref_b, atol=1e-5)
+    s2.step(200)                      # 写到另一条分支，不应污染 s1 的后续
+    assert torch.allclose(a2, ref_b, atol=1e-5)
+
+    # 再次命中，状态应与首次完全一致
+    s3 = eng.new_session()
+    eng.prefill(s3, prompt)
+    assert torch.allclose(s3.step(100), ref_a, atol=1e-5)
+    assert eng.prefix_cache.stats()["hits"] == 3
+
+
+def test_prefix_cache_lru_and_min_tokens():
+    """短于 min_tokens 不缓存；超出容量按 LRU 淘汰最久未用项。"""
+    from cloumi_infer.prefix_cache import SSMStateCache
+
+    def fake():
+        return [{"ssm": torch.zeros(1, 4)}], torch.zeros(5)
+
+    pc = SSMStateCache(max_entries=2, min_tokens=4)
+    assert pc.lookup([1, 2, 3])[0] == 0
+    pc.put([1, 2, 3], *fake())
+    assert pc.stats()["entries"] == 0        # 太短，不存
+
+    for i in range(3):
+        pc.put([10, 11, 12, 13, i], *fake())
+    assert pc.stats()["entries"] == 2
+    assert pc.lookup([10, 11, 12, 13, 0])[0] == 0     # 最早写入的被淘汰
+    assert pc.lookup([10, 11, 12, 13, 2])[0] == 5
+    # lookup 会把命中项移到队尾，再写入应淘汰另一项
+    assert pc.lookup([10, 11, 12, 13, 1])[0] == 5
+    pc.put([10, 11, 12, 13, 9], *fake())
+    assert pc.lookup([10, 11, 12, 13, 2])[0] == 0
+
+    # put 存的是快照副本：改写原 cache 不影响已存状态
+    cache, logits = fake()
+    pc.clear()
+    pc.put([20, 21, 22, 23], cache, logits)
+    cache[0]["ssm"] += 1.0
+    _, snap, _ = pc.lookup([20, 21, 22, 23])
+    assert torch.allclose(snap[0]["ssm"], torch.zeros(1, 4))
+
+
+def test_prefix_cache_across_generate_batch():
+    """generate_batch 每次新建 batcher，前缀缓存挂在 engine 上才能跨请求复用。"""
+    eng = _helix_engine()
+    cfg = _greedy(max_tokens=3, min_gen=3)
+
+    first = eng.generate_batch([_LONG], [cfg], max_batch=1, return_steps=True)[0]
+    second = eng.generate_batch([_LONG], [cfg], max_batch=1, return_steps=True)[0]
+
+    assert _tokens(second) == _tokens(first)
+    assert eng.last_batch_stats["prefix_hits"] == 1
+    assert eng.last_batch_stats["prefix_tokens_saved"] > 0
+
+
+def test_prefix_cache_disabled_for_llama():
+    """Llama 的 KV 是分页块，不走 SSM 状态快照缓存。"""
+    eng = _engine()
+    assert eng.prefix_cache is None
+    assert _helix_engine(prefix_cache_size=0).prefix_cache is None

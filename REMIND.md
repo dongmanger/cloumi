@@ -547,7 +547,7 @@ onnxruntime）。本机仍无 CUDA，CUDA 路径测试需 `skipif`。
   7) 接入面：`SamplingConfig.structured`；CLI `--regex/--json-schema/--json-object/
      --grammar/--seq-seed/--deterministic`；OpenAI 服务识别 `response_format`
      （`json_object` / `json_schema.json_schema.schema`）与原生 `structured`。
-- 当前测试基线：**139 passed, 4 skipped**（共 143 项）。
+- 当前测试基线：**145 passed, 4 skipped**（共 149 项）。
 
 ### Helix（SSM）连续批处理：固定状态拼批
 
@@ -570,12 +570,35 @@ onnxruntime）。本机仍无 CUDA，CUDA 路径测试需 `skipif`。
 - 验证：`test_helix_batched_step_matches_per_sequence`（不同 prompt 长度、含动态记忆，
   合批 logits 与逐条一致 1e-5）、`test_helix_batch_matches_single_sequence`
   （三条不同长度 prompt 端到端逐 token 一致，`max_batch_seen == 3`、`serial=False`）。
-- 下一步（未做）：状态快照前缀缓存（`hash(prefix) → 固定状态 clone`）与多 worker 路由。
+- 下一步：多 worker / 网关按前缀 hash 路由（快照可跨机传，但本进程内先做单机 LRU）。
 - 吞吐实测（CPU，6 层 / embed=256 / expand=2 / d_state=16 / window=64，4 条不同长度
   prompt、32 token 贪心，取 2 次最快）：
   `batch=1 42.1 tok/s`、`batch=2 42.7 tok/s（1.01x）`、`batch=4 69.2 tok/s（1.64x）`，
   三组输出逐 token 一致。batch=2 没有收益说明该尺寸下瓶颈是逐步 Python/框架开销，
   合批要把 batch 拉大到 4 才能摊薄；大模型或 GPU 上收益会更早出现。
+
+### SSM 状态快照前缀缓存
+
+- 对象差异：Transformer 复用按 token 增长的 KV block；SSM 缓存的是「处理完某段
+  前缀后的整份 `create_cache` 快照 + 末位 logits」。快照大小与前缀长度无关（MB 级），
+  所以不需要块表/引用计数，直接整份 clone。
+- 索引：`cloumi_infer/prefix_cache.py` 的 `SSMStateCache`，key 为滚动 crc32
+  （第 i 项对应 `tokens[:i+1]`），`lookup` 从最长前缀往回找，O(L)；命中前用完整
+  token 序列校验 hash 冲突；LRU 淘汰，`min_tokens=8` 以下不存，`max_tokens` 上限
+  防止把超长 prompt 的整份状态常驻。
+- 命中路径：最长命中长度 `n` 的 `pos = n`；`n == len(tokens)` 直接返回快照 logits，
+  否则只对 `tokens[n:]` 继续 `prefill_logits`，然后把新整段写回缓存（长 prompt
+  由此逐步建立更长前缀）。快照被 `step` 原地改写，命中后必须 `clone_cache`。
+- 接入面：`InferenceEngine(prefix_cache_size=N)`（`0` 关闭，默认 16 项）；
+  engine 的 `_prefill_session` 同时服务 `prefill()` 与 standard 生成路径；
+  `ContinuousBatcher(prefix_cache=...)` 在 `_prefill` 命中，统计写
+  `stats["prefix_hits"] / stats["prefix_tokens_saved"]`。缓存挂在 engine 上，
+  `generate_batch` 每次新建 batcher 也能跨请求复用。
+- 限制（显式）：只对 `batched_decode_kind == "ssm"` 生效；静态 KV / CUDA Graph /
+  分页 KV 不走（状态在模型内部或按块分配）；`min_tokens` 以下短 prompt 不缓存。
+- 验证：`test_prefix_cache_second_request_hits`、`_extends_shared_prefix`、
+  `_clone_isolation`、`_lru_and_min_tokens`、`_across_generate_batch`、
+  `_disabled_for_llama`；全量 **145 passed, 4 skipped**。
 
 ## WSL + AMD 显卡实测（2026-11-21）
 
