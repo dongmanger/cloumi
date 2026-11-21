@@ -491,4 +491,19 @@ onnxruntime）。本机仍无 CUDA，CUDA 路径测试需 `skipif`。
   - `CLOUMI_COMPILE=1` 基准需带 inductor 的环境；
   - Helix 的 `memory / msm / moe / pfc / neuromod / engram / shared_layers /
     delta / frozen_state` 在图后端仍显式拒绝。
+- 本轮四项的实测（Windows CPU，4 threads，prefill/decode 均用 `best-of-2/3`）：
+  | 模型 / 场景 | 结果 |
+  |---|---|
+  | Helix base prefill 32 | 逐 token 179 tok/s → 并行 2876 tok/s（**16.1x**） |
+  | Helix base prefill 128 | 179 → 6851 tok/s（**38.2x**） |
+  | Helix base decode | 172.6 tok/s（6 ms/step） |
+  | Qwen3-0.6B prefill 32 | 9.6 → 116.9 tok/s（**12.2x**） |
+  | Qwen3-0.6B prefill 128 | 9.6 → 172.7 tok/s（**18.0x**） |
+  | Qwen3-0.6B decode | 9.72 tok/s（103 ms/step）；分页 KV 9.59（**-1.3%**） |
+  | Qwen3-0.6B 批 decode | batch 1/2/4 = 10.7 / 14.4 / 21.4 tok/s |
+  | Qwen3-0.6B INT8 | 421 MiB（float 1680 MiB），decode 4.25 tok/s（**-56%**） |
+  结论：分页 KV 的 gather 本身很便宜（0.6B 上仅 -1.3%），端到端
+  `generate_batch(paged=True)` 相对连续批处理约慢 1.5x，原因是分页池按 rid
+  分配、**无法批内拼装而强制串行**，不是 gather 的开销；INT8 在 CPU 上
+  反量化成本远大于省下的读带宽，只适合内存受限场景。
 - 当前测试基线：**120 passed, 4 skipped**。
