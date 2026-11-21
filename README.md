@@ -44,6 +44,20 @@ cloumi-infer bench  --ckpt checkpoints/text_model.pt --max-tokens 64 --repeats 3
 --rep-penalty --min-gen --force-prefix --seed --no-ban-punct`。
 `--temperature 0` 为贪心；`--seed` 可复现随机采样。
 
+结构化输出与确定性采样：
+
+```bash
+# 只用正则允许的 token（互斥四选一）
+cloumi-infer generate --ckpt run/model.pt --regex "\{\"name\": \"[a-z]+\"\}" --prompt "生成 JSON"
+
+cloumi-infer generate --ckpt run/model.pt --json-schema schema.json --prompt "填表"
+cloumi-infer generate --ckpt run/model.pt --json-object --prompt "随便给我一个 JSON 对象"
+cloumi-infer generate --ckpt run/model.pt --grammar grammar.ebnf --prompt "按文法生成"
+
+# 每序列确定：结果只由 (seq_seed, 步数) 决定，与批组成无关
+cloumi-infer generate --ckpt run/model.pt --seq-seed 1234 --deterministic --prompt "你好"
+```
+
 解码附属物：
 
 ```bash
@@ -334,6 +348,60 @@ Helix 单 token 步进本身也做了零开销处理：记忆通路未启用时�
 `out.add_(res)` 原地相加，并为 SSM / 窗口注意力探测 CUDA 融合算子（可用才走，
 否则回退等价的 torch 实现）。
 
+## 结构化输出与确定性采样
+
+结构化输出把生成锁在规格内（对标 DeepInfer 的 structured outputs）：**字节级自动机**
+判前缀合法性，**词表 trie** 每步 DFS 出仍可能到达接受态的 token 并屏蔽其余 logits，
+EOS 只在接受态放行。规格不会静默放宽，不支持的关键字直接抛错。
+
+```python
+from cloumi_infer import SamplingConfig
+
+# 三种规格任选其一，挂在 SamplingConfig.structured 上
+cfg = SamplingConfig(temperature=0.2,
+                     structured={"type": "regex", "pattern": r"\d{4}-\d{2}-\d{2}"})
+cfg = SamplingConfig(temperature=0, structured={
+    "type": "json_schema",
+    "schema": {"type": "object",
+               "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
+               "required": ["name", "age"], "additionalProperties": False},
+})
+cfg = SamplingConfig(temperature=0, structured={"type": "grammar", "grammar": EBNF_TEXT})
+cfg = SamplingConfig(temperature=0, structured={"type": "json_object"})
+
+result = eng.generate("生成一个用户", cfg)
+```
+
+支持范围：
+
+- **regex**：`| () [] . * + ? {m,n}` 与转义；`.` 按一个 UTF-8 字符，字符类按单字节
+  （中文等宽字符请用字面量）。不支持环视/反向引用。
+- **JSON Schema**：`type enum const properties required additionalProperties items
+  minItems maxItems minLength maxLength`；`anyOf/oneOf/$ref/pattern` 等抛
+  `NotImplementedError`。
+- **EBNF**：字面量、字符类、选择、重复、分组；不支持递归规则（递归结构用 JSON Schema）。
+
+确定性采样解决 batch-invariant：随机源由 `(seq_seed, 步数)` 哈希派生，**与批内其它
+序列、批大小、历史重采次数无关**，同一组参数跨进程逐 token 可复现。开启后全局
+`seed` 不再播种，外部传入的 `torch.Generator` 也被忽略。
+
+```python
+cfg = SamplingConfig(temperature=0.8, top_k=50, seq_seed=1234, deterministic=True)
+```
+
+约束状态按序列持有（`Sampler.constraint`），因此：
+`distribution_batch` 在有约束时直接报错，调度器逐序列采样但仍共享同一次前向；
+结构化约束与 `silent-dash` / `early-rise` 互斥，同时配置会告警并降级为 standard；
+`force_prefix` 的 token 不经采样，但会 `prime()` 推进自动机状态。
+宽约束（如任意 JSON 字符串内容）首次进入某状态要扫全词表建缓存，之后命中复用。
+
+OpenAI 兼容服务同时接受 `response_format`：
+
+```json
+{"response_format": {"type": "json_schema",
+                     "json_schema": {"name": "user", "schema": {"type": "object"}}}}
+```
+
 ## 与 Nucleus 的行为差异（有意）
 
 | 场景 | Nucleus | CloumiInfer |
@@ -355,5 +423,6 @@ python -m pytest tests -q
 覆盖：增量 vs 全量前向 `max|Δ| < 1e-5`、采样器行为、EOS/UNK 引擎路径、CLI、OpenAI 服务
 （含 SSE 一致性、并发 429）、权重互转、HF/GGUF/ONNX 加载、AetherFlow 与 torch 对拍
 （含 Helix hadamard/route_gate/rwkv_cm）、并行 prefill 与分页 KV 一致性、INT8/INT4
-量化误差、HLM 步进优化回归、C 导出与部署校验。
-当前共 124 项：120 通过，4 项需 CUDA / 可选依赖而跳过。
+量化误差、HLM 步进优化回归、结构化约束（regex/JSON Schema/EBNF 自动机与掩码时机）、
+batch-invariant 采样、C 导出与部署校验。
+当前共 141 项：137 通过，4 项需 CUDA / 可选依赖而跳过。

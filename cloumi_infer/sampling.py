@@ -93,6 +93,10 @@ class Sampler:
     def __init__(self, cfg: SamplingConfig, vocab, vocab_size: int,
                  device=None):
         self.cfg = cfg.normalized()
+        if self.cfg.deterministic and (self.cfg.seq_seed is None
+                                       and self.cfg.seed is None):
+            raise ValueError(
+                "deterministic=True 需要 seq_seed 或 seed：否则无法派生每序列随机源")
         self.vocab = vocab
         self.vocab_size = int(vocab_size)
         self.punct = punct_ids(vocab) if self.cfg.ban_leading_punct else set()
@@ -129,6 +133,23 @@ class Sampler:
                 + int(step) * 1442695040888963407) % (2 ** 63 - 1)
         g.manual_seed(seed)
         return g
+
+    def _resolve_generator(self, gen, probs, generator=None):
+        base = self.cfg.seq_seed if self.cfg.seq_seed is not None else self.cfg.seed
+        # deterministic 模式下派生随机源优先，忽略调用方传入的持久 generator，
+        # 保证结果只由 (种子, 步数) 决定。
+        if self.cfg.deterministic and base is not None:
+            return self._step_generator(len(gen), probs)
+        if generator is not None:
+            return generator
+        return self._step_generator(len(gen), probs)
+
+    def prime(self, tokens: Sequence[int]) -> None:
+        """把「不经采样但已输出」的 token（强制前缀）推进约束状态。"""
+        if self.constraint is None:
+            return
+        for t in tokens:
+            self.constraint.accept(int(t))
 
     # ------------------------------------------------------------ 核心
 
@@ -219,7 +240,7 @@ class Sampler:
     def logits_to_token(self, logits: torch.Tensor, gen: Sequence[int]) -> int:
         """logits [V] -> 下一个 token id。gen 为已生成的 token（含 force_prefix）。"""
         probs = self.distribution(logits, gen)
-        tok = self._draw(probs, self._step_generator(len(gen), probs))
+        tok = self._draw(probs, self._resolve_generator(gen, probs))
         if self.constraint is not None:
             self.constraint.accept(tok)
         return tok
@@ -232,8 +253,7 @@ class Sampler:
         EOS 是合法终止符，必须直接放行。
         """
         probs = self.distribution(logits, gen)
-        if generator is None:
-            generator = self._step_generator(len(gen), probs)
+        generator = self._resolve_generator(gen, probs, generator)
         tok = self._draw(probs, generator)
         retry = 0
         while tok != EOS and (tok < 4 or tok >= self.vocab_size):

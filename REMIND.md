@@ -516,7 +516,38 @@ onnxruntime）。本机仍无 CUDA，CUDA 路径测试需 `skipif`。
   `generate_batch(paged=True)` 相对连续批处理约慢 1.5x，原因是分页池按 rid
   分配、**无法批内拼装而强制串行**，不是 gather 的开销；INT8 在 CPU 上
   反量化成本远大于省下的读带宽，只适合内存受限场景。
-- 当前测试基线：**120 passed, 4 skipped**。
+- 2026-11-21（结构化输出 + 确定性采样，对标 DeepInfer）：
+  1) **结构化约束** `structured.py`：规格 → 字节级自动机（regex/EBNF 用 Thompson
+     NFA，JSON Schema 用不可变帧栈下推机）→ 词表 trie 每步 DFS 出可行 token。
+     自动机必须工作在**字节**层（BPE token 可能只是 UTF-8 字符的一部分）；
+     `.` 按一个完整 UTF-8 字符编译，字符类按单字节解释。
+  2) 三个必须记住的实现点：
+     - `_NFA.step` 合并转移集必须用 `set.update`，`|=` 对 tuple 会报错；
+     - JSON 容器成员的值要用 `_value_schema(f)`（对象看 `child` 帧、数组看
+       `items`），**不能用容器自身 schema**；
+     - 数组 frame 的初始 stage 统一为 `"value"`，空数组靠
+       `b==']' and kind=="arr" and count==0` 关闭；否则首元素不进 `_scalar_done`。
+  3) 掩码顺序：`ban_leading_punct` 之后再做结构化 mask，且启用结构化时**跳过**
+     标点屏蔽（否则首字符 `{` 被误禁）；EOS 只在自动机接受态给 0 分。
+     非法 token 被强制喂入时构造直接进入 `invalid`，之后只放行 EOS。
+  4) 性能：`_JsonMachine.cache_key` 把字符串 buf 折叠成「长度类别」，
+     `try_skip` 对字符串内容整段快进；`_TokenTrie` 用 cache_key 缓存 allowed 集，
+     首次进入某状态要扫全词表（15 万词表约 1 秒），后续命中。`MAX_EXPAND=1.5M`
+     防病态规格卡死。
+  5) **确定性采样**：`SamplingConfig.seq_seed + deterministic=True`，
+     每步随机源 = `(seq_seed*6364136223846793005 + step*1442695040888963407) % (2^63-1)`，
+     只依赖 (种子, 步数)，与批内其它序列/批大小/重采次数无关。开启后全局
+     `seed` 不再播种，外部 `torch.Generator` 被忽略。`force_prefix` 不经采样
+     但已输出，调度器与引擎都调用 `sampler.prime(prefix)` 推进自动机。
+  6) 互斥与限制：约束状态每序列一份，`distribution_batch` 有约束时抛错（调度器
+     逐序列采样、共享前向不受影响）；结构化与 `silent-dash`/`early-rise` 互斥，
+     配置后告警降级为 standard；JSON Schema 只支持 `type enum const properties
+     required additionalProperties items minItems maxItems minLength maxLength`，
+     `anyOf/oneOf/$ref/pattern` 抛 `NotImplementedError`；EBNF 不支持递归规则。
+  7) 接入面：`SamplingConfig.structured`；CLI `--regex/--json-schema/--json-object/
+     --grammar/--seq-seed/--deterministic`；OpenAI 服务识别 `response_format`
+     （`json_object` / `json_schema.json_schema.schema`）与原生 `structured`。
+- 当前测试基线：**137 passed, 4 skipped**（共 141 项）。
 
 ## WSL + AMD 显卡实测（2026-11-21）
 

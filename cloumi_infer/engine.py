@@ -245,13 +245,16 @@ class InferenceEngine:
     def _stream(self, prompt: str, cfg: Optional[SamplingConfig],
                 return_steps: bool) -> Iterator:
         cfg = (cfg or SamplingConfig()).normalized()
-        if cfg.seed is not None:
+        # 旧语义是全局播种；确定性采样改用每序列独立随机源，不再污染全局 RNG
+        if cfg.seed is not None and not (cfg.deterministic or cfg.seq_seed is not None):
             torch.manual_seed(int(cfg.seed))
         sampler = Sampler(cfg, self.vocab, self.vocab_size)
 
         ids = self.encode(prompt)
         prefix = self.encode(cfg.force_prefix) if cfg.force_prefix else []
         prompt_ids = [SOS] + ids + prefix
+        # 强制前缀不计入采样，但已属于输出文本，必须同步推进结构化约束状态
+        sampler.prime(prefix)
 
         # 强制前缀已作为条件喂入，同时计入生成结果（不经过采样）
         gen: list[int] = list(prefix)

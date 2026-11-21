@@ -871,9 +871,7 @@ class _JsonMachine:
 
     def _value_schema(self, f) -> int:
         """当前值位置生效的 schema：对象成员看 child，数组元素看 items。"""
-        if f.stage != "value":
-            return f.schema
-        if f.kind == "obj" and f.child >= 0:
+        if f.kind == "obj" and f.stage == "value" and f.child >= 0:
             return f.child
         if f.kind == "arr":
             return self.reg.get(f.schema).items
@@ -886,10 +884,10 @@ class _JsonMachine:
         if b in _WS:                       # 结构位置的空白
             return stack
         st = f.stage
-        if st in ("value", "value_or_end"):
-            if st == "value_or_end" and b == 0x5D:       # ]
-                return self._close(stack)
-            if st == "value_or_end":
+        if st == "value":
+            if b == 0x5D and f.kind == "arr" and f.count == 0:
+                return self._close(stack)        # 空数组
+            if f.kind == "arr":
                 sc = self.reg.get(f.schema)
                 if sc.max_items is not None and f.count >= sc.max_items:
                     return None
@@ -915,14 +913,15 @@ class _JsonMachine:
                 sc = self.reg.get(f.schema)
                 if sc.max_items is not None and f.count >= sc.max_items:
                     return None
-                return self._top(stack, stage="value_or_end")
+                return self._top(stack, stage="value")
             if b == 0x5D:
                 return self._close(stack)
             return None
         return None                        # done 之后只允许空白
 
     def _value(self, stack, f, b):
-        sc = self.reg.get(self._value_schema(f))
+        sid = self._value_schema(f)
+        sc = self.reg.get(sid)
         if sc.enum is not None:
             cands = tuple(c for c in sc.enum if c[:1] == bytes((b,)))
             if not cands:
@@ -932,11 +931,11 @@ class _JsonMachine:
         if b == 0x7B:                      # {
             if "object" not in t:
                 return None
-            return stack + (_Frame("obj", f.schema, "key_or_end"),)
+            return stack + (_Frame("obj", sid, "key_or_end"),)
         if b == 0x5B:                      # [
             if "array" not in t:
                 return None
-            return stack + (_Frame("arr", f.schema, "value_or_end"),)
+            return stack + (_Frame("arr", sid, "value"),)
         if b == 0x22:                      # "
             if "string" not in t:
                 return None

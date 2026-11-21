@@ -125,6 +125,24 @@ def _num(body: dict, key: str, default: float) -> float:
     return default if v is None else float(v)
 
 
+def _structured_from_body(body: dict):
+    """OpenAI 风格 response_format + 原生 structured 字段 -> 约束规格。"""
+    if body.get("structured") is not None:
+        return body["structured"]
+    rf = body.get("response_format")
+    if not isinstance(rf, dict):
+        return None
+    kind = str(rf.get("type") or "")
+    if kind == "json_object":
+        return {"type": "json_object"}
+    if kind == "json_schema":
+        spec = rf.get("json_schema") or {}
+        if isinstance(spec, dict) and "schema" in spec:
+            return {"type": "json_schema", "schema": spec["schema"]}
+        return {"type": "json_schema", "schema": spec}
+    return None
+
+
 def build_cfg(body: dict, has_context: bool = False) -> SamplingConfig:
     """把 OpenAI 风格请求体映射到统一采样配置。"""
     temperature = _num(body, "temperature", 0.3)
@@ -149,6 +167,10 @@ def build_cfg(body: dict, has_context: bool = False) -> SamplingConfig:
         early_threshold=_num(body, "early_threshold", 0.9),
         # 约束解码白名单（Kernifer 协议层）：None = 不约束
         allowed_ids=(None if allowed is None else [int(t) for t in allowed]),
+        # 结构化输出：response_format / structured 二选一
+        structured=_structured_from_body(body),
+        seq_seed=body.get("seq_seed"),
+        deterministic=bool(body.get("deterministic", False)),
     )
 
 

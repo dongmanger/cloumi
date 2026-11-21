@@ -144,12 +144,15 @@ class ContinuousBatcher:
             generator = torch.Generator(device=self.device.type)
             if cfg.seed is not None:
                 generator.manual_seed(int(cfg.seed))
+            sampler = Sampler(cfg, self.vocab, self.vocab_size)
+            # 强制前缀不经采样但已属于输出，必须推进结构化约束状态
+            sampler.prime(prefix or [])
             seq = Sequence(
                 rid=rid,
                 prompt_ids=list(prompt_ids),
                 cfg=cfg,
                 gen_ids=list(prefix or []),
-                sampler=Sampler(cfg, self.vocab, self.vocab_size),
+                sampler=sampler,
                 generator=generator,
                 prompt_tokens=len(prompt_ids),
                 t0=time.perf_counter(),

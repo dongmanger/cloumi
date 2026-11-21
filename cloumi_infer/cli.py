@@ -57,6 +57,18 @@ def _add_sampling_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--no-ban-punct", action="store_true",
                    help="允许回答以标点开头")
+    p.add_argument("--regex", default=None,
+                   help="结构化输出：输出必须匹配该正则（支持 [0-9]{3} 等子集）")
+    p.add_argument("--json-schema", default=None,
+                   help="结构化输出：JSON Schema 文件路径或内联 JSON")
+    p.add_argument("--json-object", action="store_true",
+                   help="结构化输出：只要求是合法 JSON 对象")
+    p.add_argument("--grammar", default=None,
+                   help="结构化输出：EBNF 文法文件路径或内联文本")
+    p.add_argument("--seq-seed", type=int, default=None,
+                   help="每序列确定性采样种子（结果与批组成无关）")
+    p.add_argument("--deterministic", action="store_true",
+                   help="按 (seq_seed, 步数) 派生随机源，保证 batch-invariant")
     _add_decode_args(p)
 
 
@@ -74,6 +86,33 @@ def _add_decode_args(p: argparse.ArgumentParser) -> None:
                    help="不提供 --draft 时，用该 slot 数构建随机草稿（仅验证通路）")
 
 
+def _structured_spec(args):
+    """把 CLI 的 --regex/--json-schema/--json-object/--grammar 归一成规格。"""
+    regex = getattr(args, "regex", None)
+    schema = getattr(args, "json_schema", None)
+    grammar = getattr(args, "grammar", None)
+    is_obj = bool(getattr(args, "json_object", False))
+    if sum(bool(x) for x in (regex, schema, grammar, is_obj)) > 1:
+        raise ValueError("--regex / --json-schema / --json-object / --grammar 只能选一个")
+    if regex:
+        return {"type": "regex", "pattern": regex}
+    if schema:
+        if os.path.isfile(schema):
+            with open(schema, "r", encoding="utf-8") as f:
+                schema = json.load(f)
+        else:
+            schema = json.loads(schema)
+        return {"type": "json_schema", "schema": schema}
+    if is_obj:
+        return {"type": "json_object"}
+    if grammar:
+        if os.path.isfile(grammar):
+            with open(grammar, "r", encoding="utf-8") as f:
+                grammar = f.read()
+        return {"type": "grammar", "grammar": grammar}
+    return None
+
+
 def _sampling_cfg(args) -> SamplingConfig:
     return SamplingConfig(
         temperature=args.temperature,
@@ -88,6 +127,9 @@ def _sampling_cfg(args) -> SamplingConfig:
         decode_mode=args.decode_mode,
         gamma=args.gamma,
         early_threshold=args.early_threshold,
+        structured=_structured_spec(args),
+        seq_seed=args.seq_seed,
+        deterministic=args.deterministic,
     )
 
 
