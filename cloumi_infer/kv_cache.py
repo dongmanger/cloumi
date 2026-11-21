@@ -4,9 +4,10 @@
 ``[1, H, T, hd]``，空间会随最长序列碎片化增长；分页把 KV 切成固定块，
 按需分配、整块回收，容量可精确核算（写满即抛错，不静默截断）。
 
-范围说明：本类只负责 **KV 的存储与寻址**（block_table / gather），不参与
-注意力计算。torch 路径仍用连续 KV（见 ``llama.py``）；要真正用分页做
-attention，需要在模型侧按 block_table gather 后再算，属于 CUDA 内核范畴。
+范围说明：本类本身只负责 **KV 的存储与寻址**（block_table / gather）。要让模型
+真正在分页块上做 attention，需要内核级支持；torch 路径由 `PagedCacheList`
+把分页池包装成模型 cache（每步 gather 成连续视图），用于容量精确核算与
+长上下文场景，代价是每步一次 gather 拷贝。
 
 存储布局：``k[layer]`` / ``v[layer]`` 形状 ``[num_blocks, block_size, H, hd]``，
 块号全局共享（同一块号在所有层指向同一逻辑位置），因此 ``block_table``
@@ -138,6 +139,36 @@ class PagedKVCache:
         self._lengths[rid] = end
         return end
 
+    def append_many(self, rid: str, ks: List[torch.Tensor],
+                    vs: List[torch.Tensor]) -> int:
+        """把各层同一批新 KV 一次性追加（所有层共享同一逻辑位置）。
+
+        ks/vs 为每层的 ``[T, H, hd]``；长度必须一致，起点取序列当前长度。
+        逐层分别调用 ``append`` 会把长度累加多次，故这里统一写一次长度。
+        """
+        if rid not in self._tables:
+            raise KeyError(f"序列未分配: {rid}")
+        if not ks:
+            return self._lengths[rid]
+        n = ks[0].permute(1, 0, 2).shape[0]
+        for k in ks:
+            if k.permute(1, 0, 2).shape[0] != n:
+                raise ValueError("append_many 各层 token 数不一致")
+        start = self._lengths[rid]
+        end = start + n
+        table = self._grow(rid, end)
+        # [H,T,hd] -> [T,H,hd]：必须 permute，reshape 会按内存顺序错位
+        ks = [k.permute(1, 0, 2).contiguous() for k in ks]
+        vs = [v.permute(1, 0, 2).contiguous() for v in vs]
+        for t in range(n):
+            pos = start + t
+            blk, off = table[pos // self.block_size], pos % self.block_size
+            for layer in range(self.num_layers):
+                self.k[layer][blk, off] = self._encode(ks[layer][t], self.k_scale[layer])
+                self.v[layer][blk, off] = self._encode(vs[layer][t], self.v_scale[layer])
+        self._lengths[rid] = end
+        return end
+
     def gather(self, rid: str, layer: int) -> Tuple[torch.Tensor, torch.Tensor]:
         """按 block_table 取回该序列的有效 KV，形状 ``[L, H, hd]``。"""
         if rid not in self._tables:
@@ -189,3 +220,61 @@ class PagedKVCache:
     def clear(self) -> None:
         for rid in list(self._tables):
             self.free(rid)
+
+
+class PagedCacheList:
+    """把 `PagedKVCache` 包装成模型可直接使用的 cache 列表。
+
+    模型侧契约与连续 KV 一致：``caches[layer]`` 是含 ``k`` / ``v`` / ``len``
+    （Llama 还需要 ``pos``）的 dict。区别是：
+
+    - ``k`` / ``v`` 每步由 block_table gather 成连续视图（只读，不常驻）；
+    - 模型在 ``paged=True`` 的 cache 上不写回连续副本，而是把本次新增的 KV
+      放进 ``new_k`` / ``new_v``；``flush()`` 再统一追加进块池。
+
+    这样 KV 真实存储只存在块池里，容量由 ``PagedKVCache.stats()`` 精确核算。
+    gather 的拷贝代价换来了「块级分配/回收」与长上下文下的内存可核算性。
+    """
+
+    def __init__(self, pool: PagedKVCache, rid: str,
+                 dtype: torch.dtype = torch.float32):
+        if rid not in pool._tables:
+            pool.allocate(rid, 0)
+        self.pool = pool
+        self.rid = rid
+        self.dtype = dtype
+        self._entries = [
+            {"paged": True, "layer": i, "new_k": None, "new_v": None,
+             "k": None, "v": None, "len": 0}
+            for i in range(pool.num_layers)
+        ]
+
+    def __len__(self) -> int:
+        return self.pool.num_layers
+
+    def __getitem__(self, layer: int) -> dict:
+        entry = self._entries[layer]
+        length = self.pool.length(self.rid)
+        k, v = self.pool.gather(self.rid, layer)
+        # gather 返回 [L,H,hd]，模型 cache 契约是 [B,H,L,hd]
+        entry["k"] = k.to(self.dtype).permute(1, 0, 2).unsqueeze(0)
+        entry["v"] = v.to(self.dtype).permute(1, 0, 2).unsqueeze(0)
+        entry["len"] = length
+        entry["pos"] = torch.tensor([length], dtype=torch.long,
+                                    device=self.pool.device)
+        entry["new_k"] = entry["new_v"] = None
+        return entry
+
+    def flush(self) -> int:
+        """把各层新增 KV 追加进块池，返回写后的长度（幂等；无新增则直接返回）。"""
+        ks, vs = [], []
+        for entry in self._entries:
+            if entry["new_k"] is None:
+                return self.pool.length(self.rid)
+            ks.append(entry["new_k"][0])
+            vs.append(entry["new_v"][0])
+            entry["new_k"] = entry["new_v"] = None
+        return self.pool.append_many(self.rid, ks, vs)
+
+    def length(self) -> int:
+        return self.pool.length(self.rid)

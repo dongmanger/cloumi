@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from cloumi_infer.engine import InferenceEngine
-from cloumi_infer.kv_cache import PagedCacheFullError, PagedKVCache
+from cloumi_infer.kv_cache import PagedCacheFullError, PagedCacheList, PagedKVCache
 from cloumi_infer.llama import LlamaConfig, LlamaLM
 from cloumi_infer.sampling import SamplingConfig
 from cloumi_infer.scheduler import ContinuousBatcher
@@ -139,3 +139,53 @@ def test_paged_cache_full_raises():
     cache.free("a")
     cache.allocate("b", 1)
     assert cache.stats()["used_blocks"] == 1
+
+
+def test_paged_cache_list_matches_continuous_kv():
+    """PagedCacheList 接入模型后，逐步 logits / KV 与连续 cache 逐位一致。"""
+    torch.manual_seed(0)
+    model = LlamaLM(LlamaConfig(**_CFG))
+    model.eval()
+    ids = [4, 5, 6, 7, 8, 9]
+    pool = PagedKVCache(model.num_layers, model.num_kv_heads, model.head_dim,
+                        num_blocks=8, block_size=4, dtype=torch.float32)
+    view = PagedCacheList(pool, "s", dtype=torch.float32)
+    cont = model.create_cache(batch=1, device="cpu")
+
+    with torch.no_grad():
+        paged_logits, cont_logits = [], []
+        for t in ids:
+            paged_logits.append(model.step(torch.tensor([t]), view)[0])
+            view.flush()                     # 模型只上报新增 KV，由调用方落池
+            cont_logits.append(model.step(torch.tensor([t]), cont)[0])
+
+    for a, b in zip(paged_logits, cont_logits):
+        assert torch.allclose(a, b, atol=1e-5, rtol=1e-4)
+    # KV 只存在块池里：gather 结果应与连续 cache 完全相同
+    assert pool.length("s") == len(ids)
+    assert len(pool.block_table("s")) == 2          # ceil(6 / 4)
+    for layer in range(model.num_layers):
+        gk, gv = pool.gather("s", layer)
+        assert torch.allclose(gk, cont[layer]["k"][0].permute(1, 0, 2),
+                              atol=1e-5, rtol=1e-4)
+        assert torch.allclose(gv, cont[layer]["v"][0].permute(1, 0, 2),
+                              atol=1e-5, rtol=1e-4)
+    pool.free("s")
+    assert pool.stats()["used_blocks"] == 0
+
+
+def test_generate_batch_paged_matches_continuous():
+    """paged=True 的整条生成路径与连续 KV 逐 token 一致，结束后块全部归还。"""
+    eng = _engine()
+    cfg = _greedy(max_tokens=5, min_gen=5)
+    prompts = ["ab", "hello"]
+
+    expects = [_tokens(eng.generate(p, cfg, return_steps=True))
+               for p in prompts]
+    outs = eng.generate_batch(prompts, [cfg] * len(prompts), max_batch=2,
+                              max_seq=32, return_steps=True, paged=True)
+    assert eng.last_batch_stats["paged"] is True
+    assert eng.last_batch_stats["max_batch_seen"] == 1   # 分页池按 rid 分配，强制串行
+    for expect, got in zip(expects, outs):
+        assert _tokens(got) == expect
+        assert got.completion_tokens == 5

@@ -243,7 +243,8 @@ class InferenceEngine:
 
     @torch.no_grad()
     def generate_batch(self, prompts, cfgs=None, max_batch: int = 8,
-                       max_seq: int = 2048, return_steps: bool = False) -> list:
+                       max_seq: int = 2048, return_steps: bool = False,
+                       paged: bool = False) -> list:
         """连续批处理：一次前向推进多条请求，返回与 prompts 同序的结果。
 
         限制（显式，不做隐式降级）：
@@ -251,6 +252,8 @@ class InferenceEngine:
           请逐条调用 generate()；
         - 模型不支持真批时（Helix 的 SSM 状态带标量 pos）调度器自动串行，
           结果与逐条 generate 一致，只是并发度不提升（见 last_batch_stats）。
+        - ``paged=True``：KV 存进分页块池（容量可精确核算），代价是每步一次
+          gather 拷贝且无法批内拼装（强制串行）。
         """
         from .scheduler import ContinuousBatcher
 
@@ -264,7 +267,8 @@ class InferenceEngine:
 
         batcher = ContinuousBatcher(
             self.model, self.vocab, self.vocab_size, device=self.device,
-            max_batch=max_batch, max_seq=max_seq, return_steps=return_steps)
+            max_batch=max_batch, max_seq=max_seq, return_steps=return_steps,
+            paged=paged)
         rids = []
         for prompt, raw in zip(prompts, cfgs):
             cfg = (raw or SamplingConfig()).normalized()

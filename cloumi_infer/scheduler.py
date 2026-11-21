@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ from typing import Dict, List, Optional
 import torch
 
 from .engine import GenerationResult
+from .kv_cache import PagedCacheList, PagedKVCache
 from .model_base import prefill_logits
 from .sampling import EOS, SOS, Sampler, SamplingConfig
 from .tokenizer import IncrementalDecoder
@@ -62,7 +64,9 @@ class ContinuousBatcher:
     def __init__(self, model, vocab, vocab_size: int, device="cpu",
                  max_batch: int = 8, max_seq: int = 2048,
                  prefill_chunk: int = 256, dtype=None,
-                 return_steps: bool = False):
+                 return_steps: bool = False, paged: bool = False,
+                 paged_blocks: Optional[int] = None,
+                 paged_block_size: int = 16):
         self.model = model
         self.vocab = vocab
         self.vocab_size = int(vocab_size)
@@ -75,6 +79,28 @@ class ContinuousBatcher:
             getattr(model, "supports_batched_decode", False))
         # 不支持真批的模型强制串行：批大小 1 时不会走 padding/mask 路径
         self.max_batch = 1 if not self.supports_batch else max(1, int(max_batch))
+
+        # 分页 KV：KV 只存块池，每步 gather 成连续视图。分页池按 rid 分配块，
+        # 因此每条序列的 cache 不可批内拼装，强制串行（批处理留给连续 KV）。
+        # 只对 torch LlamaLM 生效（有 rotary；aether 图后端 cache 是 numpy）。
+        self.paged = (bool(paged) and hasattr(model, "rotary")
+                      and hasattr(model, "num_kv_heads"))
+        self.paged_pool: Optional[PagedKVCache] = None
+        if self.paged:
+            block_size = max(1, int(paged_block_size))
+            cap_tokens = self.max_seq * max(1, int(max_batch))
+            blocks = int(paged_blocks or (math.ceil(cap_tokens / block_size) + 8))
+            self.paged_pool = PagedKVCache(
+                int(getattr(model, "num_layers")), int(model.num_kv_heads),
+                int(model.head_dim), num_blocks=blocks, block_size=block_size,
+                dtype=torch.float32, device=self.device)
+            self.max_batch = 1
+
+        self._cache_dtype = torch.float32
+        try:
+            self._cache_dtype = next(model.parameters()).dtype
+        except (StopIteration, AttributeError):
+            pass
 
         self._pending: List[Sequence] = []
         self._active: Dict[str, Sequence] = {}
@@ -89,6 +115,7 @@ class ContinuousBatcher:
             "rounds": 0,
             "max_batch_seen": 0,
             "serial": not self.supports_batch,
+            "paged": self.paged,
         }
 
     @staticmethod
@@ -213,8 +240,11 @@ class ContinuousBatcher:
     # ------------------------------------------------------------ 预填充
 
     def _prefill(self, s: Sequence) -> None:
-        s.cache = self.model.create_cache(
-            batch=1, device=self.device, dtype=self.dtype)
+        if self.paged:
+            s.cache = PagedCacheList(self.paged_pool, s.rid, dtype=self._cache_dtype)
+        else:
+            s.cache = self.model.create_cache(
+                batch=1, device=self.device, dtype=self.dtype)
         # gen_ids 初始即 force_prefix（与 engine._stream 的语义一致）
         tokens = [SOS] + list(s.prompt_ids) + list(s.gen_ids)
         logits = None
@@ -222,8 +252,14 @@ class ContinuousBatcher:
             chunk = torch.tensor([tokens[i:i + self.prefill_chunk]],
                                  dtype=torch.long, device=self.device)
             logits = prefill_logits(self.model, chunk, s.cache)
+            self._flush_paged(s)
         s.pos = len(tokens)
         s.logits = logits[0] if logits is not None else None
+
+    def _flush_paged(self, s: Sequence) -> None:
+        """分页模式：把本步新增 KV 写进块池（连续 KV 无需处理）。"""
+        if isinstance(s.cache, PagedCacheList):
+            s.cache.flush()
 
     # ------------------------------------------------------------ 批内前向
 
@@ -236,6 +272,7 @@ class ContinuousBatcher:
         if len(seqs) == 1:
             logits = self.model.step(tok, seqs[0].cache)
             seqs[0].pos += 1
+            self._flush_paged(seqs[0])
             return logits
 
         lens = [int(s.cache[0]["k"].shape[2]) for s in seqs]
@@ -304,6 +341,8 @@ class ContinuousBatcher:
             self.stats["cancelled"] += 1
         elif reason == "preempted":
             self.stats["preempted"] += 1
+        if isinstance(s.cache, PagedCacheList):
+            self.paged_pool.free(s.rid)
         s.cache = None
 
     def _result(self, s: Sequence) -> GenerationResult:

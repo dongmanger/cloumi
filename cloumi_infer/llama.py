@@ -217,12 +217,21 @@ class LlamaAttention(nn.Module):
 
         if cache is not None:
             prev_k, prev_v = cache.get("k"), cache.get("v")
-            if prev_k is not None and prev_k.shape[2] > 0:
-                k = torch.cat([prev_k, k], dim=2)
-                v = torch.cat([prev_v, v], dim=2)
-            cache["k"] = k
-            cache["v"] = v
-            cache["len"] = k.shape[2]
+            if cache.get("paged"):
+                # 分页池模式：历史 KV 由 PagedCacheList 每步 gather。先留出本次
+                # 新增部分（供 flush 落池），再把历史拼进来参与本次注意力。
+                new_k, new_v = k, v
+                if prev_k is not None and prev_k.shape[2] > 0:
+                    k = torch.cat([prev_k, k], dim=2)
+                    v = torch.cat([prev_v, v], dim=2)
+                cache["new_k"], cache["new_v"] = new_k, new_v
+            else:
+                if prev_k is not None and prev_k.shape[2] > 0:
+                    k = torch.cat([prev_k, k], dim=2)
+                    v = torch.cat([prev_v, v], dim=2)
+                cache["k"] = k
+                cache["v"] = v
+                cache["len"] = k.shape[2]
 
         kv_len = k.shape[2]
         if self.n_rep > 1:
