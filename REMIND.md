@@ -144,6 +144,22 @@ loaded = load_model(path, vocab_path=None, device="cpu")# -> LoadedModel(model, 
     每层都会覆盖（不是每 token 只写一次）。
 20. **MSM 不做 C 端**：每层状态 `msm_blocks × msm_heads × head_dim² × 4B × 2`
     默认就是 MB 级，边缘设备放不下；导出时显式 `NotImplementedError` 并给出估算。
+21. **HF 词表不能复用 `BPEVocab`**：后者把 id 从 4 起重排，会与 `out_head` 行序错位。
+    HF 目录 / GGUF 内嵌词表统一走 `HFBPEVocab`（完全保留原始 id，只做 byte-level
+    映射 + merges 合并）。非 BPE（Unigram/SentencePiece）显式 `NotImplementedError`。
+22. **tied 模型 HF 不存 `lm_head.weight`**：`load_state_dict(strict=False)` 会把
+    `out_head.weight` 报 missing。三个加载器都按 `cfg.tie_word_embeddings` 过滤该键
+    （GGUF 用「有无 `output.weight`」判定 tie）。
+23. **GGUF dims 是反序的**（最内层在前），必须 `tuple(reversed(dims))`；数据区起点是
+    header 末尾向上对齐到 `general.alignment`（默认 32）。块内布局、Q4_K 的 6-bit
+    scale/min 打包都按 llama.cpp 原格式，测试用合成 GGUF 逐字节校验。
+24. **safetensors 不接受共享存储**：`tie_word_embeddings=True` 时 `save_file` 会报错，
+    导出/测试前先 `.clone()`（真实 HF 权重本身不会共享）。
+25. **未实现的 GGUF 量化类型必须提前报错**：Q5_x / Q6_K / Q2_K 等只保留在类型表里
+    用于报错，`GGUFReader` 解析 header 时即抛 `NotImplementedError`，不要等到
+    反量化才炸（否则会先 reshape 出错，错误信息误导）。
+26. **ONNX 只当权重容器**：只读 `graph.initializer`，超参优先取同目录 `config.json`，
+    缺失时按张量形状推断；不引入 onnxruntime，也不执行 ONNX 图。
 
 ## 6. 阶段计划
 
@@ -195,6 +211,10 @@ python -m cloumi_infer.cli chat --ckpt run/model.pt
 本机实测环境：Python 3.8.10 + torch 2.4.1+cpu + **numpy 1.24.4**（已修复此前的
 numpy 初始化失败）+ pytest 8.3.5 + fastapi/uvicorn/httpx。
 
+2026-11-21 为「主流模型支持」新增（可选依赖，缺失时对应格式显式报错）：
+`safetensors 0.5.3`（HF 权重）与 `onnx 1.17.0`（只解析 initializer，不装
+onnxruntime）。本机仍无 CUDA，CUDA 路径测试需 `skipif`。
+
 ## 9. 进度记录
 
 - 2026-11-20：完成需求对齐，创建独立仓库与交接文档。
@@ -239,3 +259,15 @@ numpy 初始化失败）+ pytest 8.3.5 + fastapi/uvicorn/httpx。
   测试 48 passed。P0–P11 全部完成。
 - 下一步：可选 —— `allowed_ids` 在服务请求体暴露、Kernifer 调试台展示、
   C 端二进制对拍（需先有 g++/clang 或 ESP32 工具链）。
+- 2026-11-21：**M1 统一推理契约 + Llama 通用路径**（详见
+  `.trae/documents/CloumiInfer-主流模型支持与HLM推理加速.md`）—— 新增
+  `model_base.py`（`CausalLM` Protocol / `has_native_prefill` / `prefill_logits`）
+  与 `llama.py`（LlamaConfig / RMSNorm / RoPE(linear+llama3) / GQA / SwiGLU /
+  分块 prefill / tie / `to_half`）。`Session` 支持 batch，`prefill` 走统一入口，
+  采样新增 `distribution_batch` / `logits_to_tokens`。测试 55 passed。
+- 2026-11-21：**M2 权重格式** —— `hf_loader.py`（HF 名映射 + safetensors 分片 +
+  `pytorch_model.bin` 回退 + `tokenizer.json` → `HFBPEVocab`）、`gguf.py`
+  （v2/v3 解析 + F32/F16/BF16/F64/I8/I16/I32/I64 + Q4_0/Q8_0/Q4_K 反量化）、
+  `onnx_weights.py`（initializer 作权重源）；`registry.load_model` 自动探测
+  HF 目录 / `.gguf` / `.onnx`，CLI 增加 `--arch {auto,helix,llama,gguf,onnx}`。
+  新增测试 21 条（合成 GGUF 逐字节校验反量化），全量 76 passed。

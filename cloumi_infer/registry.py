@@ -64,16 +64,25 @@ def _load_safetensors(path: str) -> dict:
 
 def load_model(path: str, vocab_path: Optional[str] = None,
                device: str = "cpu") -> LoadedModel:
-    """加载模型。path 可以是 .pt 文件，也可以是自描述目录。"""
+    """加载模型，按扩展名/配置自动探测格式。
+
+    - 目录：HF config.json（model_type 存在、无 Helix 的 model 键）→ hf_loader；
+      否则按 CloumiInfer 自描述目录处理。
+    - 文件：.gguf → gguf；.onnx → onnx_weights；.pt/.bin → 训练 ckpt。
+    """
     if os.path.isdir(path):
         cfg_path = os.path.join(path, "config.json")
         if not os.path.isfile(cfg_path):
             raise FileNotFoundError(f"目录缺少 config.json: {path}")
         with open(cfg_path, encoding="utf-8") as f:
             raw = json.load(f)
+        if "model" not in raw and "model_type" in raw and "hidden_size" in raw:
+            from .hf_loader import load_hf_model
+            return load_hf_model(path, device=device)
         config = ModelConfig.from_dict(raw.get("model", raw))
         weights = raw.get("weights", "model.pt")
         weight_path = os.path.join(path, weights)
+        ckpt = {}
         if weight_path.endswith(".safetensors"):
             state = _load_safetensors(weight_path)
         else:
@@ -99,6 +108,14 @@ def load_model(path: str, vocab_path: Optional[str] = None,
 
     if not os.path.isfile(path):
         raise FileNotFoundError(path)
+
+    lower = path.lower()
+    if lower.endswith(".gguf"):
+        from .gguf import load_gguf_model
+        return load_gguf_model(path, device=device)
+    if lower.endswith(".onnx"):
+        from .onnx_weights import load_onnx_model
+        return load_onnx_model(path, device=device)
 
     # 本地可信 ckpt 才使用 weights_only=False（含 pickled 优化器状态）
     ckpt = torch.load(path, map_location="cpu", weights_only=False)

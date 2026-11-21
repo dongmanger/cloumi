@@ -104,7 +104,7 @@ def test_tie_embeddings_and_bias_switch():
     assert tied.out_head.weight is tied.tok_emb.weight
     biased = _model(attention_bias=True, mlp_bias=True)
     assert biased.layers[0].attn.q_proj.bias is not None
-    assert biased.layers[0].mlp.down_proj.bias is not None
+    assert biased.layers[0].mlp.down.bias is not None
 
 
 def test_engine_drives_llama_lm():

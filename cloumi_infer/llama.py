@@ -241,12 +241,12 @@ class LlamaMLP(nn.Module):
     def __init__(self, config: LlamaConfig):
         super().__init__()
         bias = bool(config.mlp_bias)
-        self.gate_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=bias)
-        self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=bias)
-        self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=bias)
+        self.gate = nn.Linear(config.hidden_size, config.intermediate_size, bias=bias)
+        self.up = nn.Linear(config.hidden_size, config.intermediate_size, bias=bias)
+        self.down = nn.Linear(config.intermediate_size, config.hidden_size, bias=bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        return self.down(F.silu(self.gate(x)) * self.up(x))
 
 
 class LlamaBlock(nn.Module):
@@ -254,15 +254,15 @@ class LlamaBlock(nn.Module):
 
     def __init__(self, config: LlamaConfig):
         super().__init__()
-        self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.ln1 = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.attn = LlamaAttention(config)
-        self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.ln2 = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.mlp = LlamaMLP(config)
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
                 cache: Optional[dict] = None) -> torch.Tensor:
-        h = x + self.attn(self.input_layernorm(x), cos, sin, cache)
-        return h + self.mlp(self.post_attention_layernorm(h))
+        h = x + self.attn(self.ln1(x), cos, sin, cache)
+        return h + self.mlp(self.ln2(h))
 
 
 class LlamaLM(nn.Module):

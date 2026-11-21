@@ -26,11 +26,14 @@ from .sampling import SamplingConfig
 
 def _add_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--ckpt", required=True,
-                   help="模型路径：.pt 文件或自描述目录")
+                   help="模型路径：.pt / 自描述目录 / HF 目录 / .gguf / .onnx")
     p.add_argument("--vocab", default=None,
                    help="词表 .vocab.json（默认在 ckpt 旁同目录查找）")
     p.add_argument("--device", default="cpu",
                    help="cpu / cuda / auto（默认 cpu）")
+    p.add_argument("--arch", default="auto",
+                   choices=("auto", "helix", "llama", "gguf", "onnx"),
+                   help="强制权重格式（auto 按扩展名/config.json 探测）")
 
 
 def _add_sampling_args(p: argparse.ArgumentParser) -> None:
@@ -128,7 +131,19 @@ def _build_draft(args, vocab_size: int, device: str):
 
 def _load(args) -> tuple[LoadedModel, InferenceEngine]:
     device = _resolve_device(args.device)
-    loaded = load_model(args.ckpt, vocab_path=args.vocab, device=device)
+    arch = getattr(args, "arch", "auto")
+    if arch in ("llama", "gguf", "onnx"):
+        if arch == "llama":
+            from .hf_loader import load_hf_model
+            loaded = load_hf_model(args.ckpt, device=device)
+        elif arch == "gguf":
+            from .gguf import load_gguf_model
+            loaded = load_gguf_model(args.ckpt, device=device)
+        else:
+            from .onnx_weights import load_onnx_model
+            loaded = load_onnx_model(args.ckpt, device=device)
+    else:
+        loaded = load_model(args.ckpt, vocab_path=args.vocab, device=device)
     vocab = loaded.vocab
     vocab_size = loaded.vocab_size
     if getattr(args, "kernifer", False):

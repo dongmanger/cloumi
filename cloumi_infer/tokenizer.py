@@ -268,6 +268,131 @@ class BPEVocab:
         return cls(data["chars"], data["merges"])
 
 
+def _bytes_to_unicode() -> dict:
+    """GPT-2 字节 -> 可见 unicode 字符映射（tokenizer.json 的 byte-level 约定）。"""
+    bs = (list(range(ord("!"), ord("~") + 1))
+          + list(range(ord("¡"), ord("¬") + 1))
+          + list(range(ord("®"), ord("ÿ") + 1)))
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return dict(zip(bs, map(chr, cs)))
+
+
+# 模块级缓存：所有 HFBPEVocab 共享同一份字节映射（256 项，只读）
+_B2U = _bytes_to_unicode()
+_U2B = {u: b for b, u in _B2U.items()}
+
+
+class HFBPEVocab:
+    """HuggingFace tokenizer.json（byte-level BPE）词表，保持原始 token id。
+
+    与 BPEVocab 的关键区别：id 完全沿用 tokenizer.json 的 vocab，不做 4..N
+    重排（否则与模型 out_head 的行序错位）。用于加载 Llama / Qwen 等 HF
+    权重目录自带的词表。
+    """
+
+    PAD_TOKEN = 0
+    UNK_TOKEN = 1
+    SOS_TOKEN = 2
+    EOS_TOKEN = 3
+
+    def __init__(self, vocab: dict, merges: list, specials=None):
+        self.tok2id = {t: int(i) for t, i in vocab.items()}
+        self.id2tok = {i: t for t, i in self.tok2id.items()}
+        self.merges = [tuple(m) if isinstance(m, (list, tuple))
+                       else tuple(str(m).split()) for m in merges]
+        self._rank = {p: i for i, p in enumerate(self.merges)}
+        self.b2u = _B2U
+        self.u2b = _U2B
+        self.specials = set(specials or ())
+        self.vocab_size = (max(self.tok2id.values()) + 1) if self.tok2id else 0
+
+    def size(self) -> int:
+        return self.vocab_size
+
+    def encode(self, text: str) -> list:
+        """按 GPT-2 byte-level BPE 编码：字节→可见字符→贪心合并（堆 + 链表 O(n log n)）。"""
+        if not text:
+            return []
+        syms = [self.b2u[b] for b in text.encode("utf-8")]
+        n = len(syms)
+        if n == 1:
+            return [self.tok2id.get(syms[0], self.UNK_TOKEN)]
+        import heapq
+        rank = self._rank
+        prev = list(range(-1, n - 1))
+        nxt = list(range(1, n + 1))
+        alive = [True] * n
+        heap = []
+        for i in range(n - 1):
+            r = rank.get((syms[i], syms[i + 1]))
+            if r is not None:
+                heap.append((r, i))
+        heapq.heapify(heap)
+        while heap:
+            r, i = heapq.heappop(heap)
+            j = nxt[i]
+            if not alive[i] or j >= n or not alive[j]:
+                continue
+            if rank.get((syms[i], syms[j])) != r:      # 堆里的过期项
+                continue
+            syms[i] = syms[i] + syms[j]
+            alive[j] = False
+            nj = nxt[j]
+            nxt[i] = nj
+            if nj < n:
+                prev[nj] = i
+                r2 = rank.get((syms[i], syms[nj]))
+                if r2 is not None:
+                    heapq.heappush(heap, (r2, i))
+            p = prev[i]
+            if p >= 0:
+                r2 = rank.get((syms[p], syms[i]))
+                if r2 is not None:
+                    heapq.heappush(heap, (r2, p))
+        return [self.tok2id.get(syms[i], self.UNK_TOKEN)
+                for i in range(n) if alive[i]]
+
+    def decode(self, tokens: list) -> str:
+        buf = bytearray()
+        for t in tokens:
+            tok = self.id2tok.get(int(t))
+            if not tok or tok in self.specials:
+                continue
+            for ch in tok:
+                b = self.u2b.get(ch)
+                if b is not None:
+                    buf.append(b)
+        return bytes(buf).decode("utf-8", errors="replace")
+
+    @classmethod
+    def from_tokenizer_json(cls, path: str) -> "HFBPEVocab":
+        """解析 tokenizer.json；非 BPE（如 Unigram/SentencePiece）显式拒绝。"""
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        model = data.get("model") or {}
+        kind = model.get("type")
+        if kind != "BPE":
+            raise NotImplementedError(
+                f"暂不支持 tokenizer 类型 {kind}（当前仅 byte-level BPE）")
+        vocab = dict(model.get("vocab") or {})
+        merges = model.get("merges") or []
+        if not merges:
+            raise NotImplementedError("tokenizer.json 缺少 merges，无法做 BPE 编码")
+        specials = set()
+        for item in (data.get("added_tokens") or []):
+            content, idx = item.get("content"), item.get("id")
+            if content is not None and idx is not None:
+                vocab.setdefault(content, int(idx))
+                specials.add(content)
+        return cls(vocab, merges, specials)
+
+
 def build_vocab_from_data(data_path: str, max_vocab: int = 512) -> ChineseVocab:
     """从数据构建词表（按 DATA_CHARS 顺序）
 
