@@ -156,5 +156,28 @@ class Sampler:
             return int(probs.argmax().item())
         return int(torch.multinomial(probs, 1).item())
 
+    # ---------------------------------------------------- 批处理（[B,V]）
+
+    def distribution_batch(self, logits: torch.Tensor,
+                           gens: Sequence[Sequence[int]]) -> torch.Tensor:
+        """logits [B,V] -> 每行归一化分布 [B,V]。
+
+        逐行复用 distribution，保证批处理与单序列的解码规则逐位一致。
+        """
+        if logits.dim() != 2:
+            raise ValueError(f"distribution_batch 需要 logits 形状 [B,V]，收到 {tuple(logits.shape)}")
+        if len(gens) != logits.shape[0]:
+            raise ValueError(f"gens 长度 {len(gens)} 与 batch {logits.shape[0]} 不一致")
+        rows = [self.distribution(logits[i], gens[i]) for i in range(logits.shape[0])]
+        return torch.stack(rows, dim=0)
+
+    def logits_to_tokens(self, logits: torch.Tensor,
+                         gens: Sequence[Sequence[int]]) -> torch.Tensor:
+        """logits [B,V] -> 每行一个 token id（LongTensor [B]）。"""
+        probs = self.distribution_batch(logits, gens)
+        if self.cfg.temperature <= 0:
+            return probs.argmax(dim=-1)
+        return torch.multinomial(probs, 1).squeeze(1)
+
     def is_special(self, tok: int) -> bool:
         return tok < 4 or tok >= self.vocab_size

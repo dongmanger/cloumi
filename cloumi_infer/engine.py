@@ -12,6 +12,7 @@ from typing import Iterator, Optional
 import torch
 
 from .decode import early_rise_stream, silent_dash_stream
+from .model_base import prefill_logits
 from .sampling import EOS, PAD, SOS, Sampler, SamplingConfig
 
 
@@ -31,15 +32,22 @@ class GenerationResult:
 class Session:
     """一次对话的状态：每层 SSM 状态 + 窗口 KV（由模型 create_cache 建立）。"""
 
-    def __init__(self, model, device):
+    def __init__(self, model, device, batch: int = 1):
         self.model = model
         self.device = device
-        self.caches = model.create_cache(batch=1, device=device)
+        self.batch = int(batch)
+        self.caches = model.create_cache(batch=self.batch, device=device)
         self.pos = 0
 
-    def step(self, token: int) -> torch.Tensor:
-        tok = torch.tensor([token], dtype=torch.long, device=self.device)
-        self.pos += 1
+    def step(self, token) -> torch.Tensor:
+        """token 为 int / [B] / [B,1]；返回 logits [B, vocab]。"""
+        if isinstance(token, torch.Tensor):
+            tok = token.to(dtype=torch.long, device=self.device)
+        else:
+            tok = torch.tensor([token], dtype=torch.long, device=self.device)
+        if tok.dim() == 0:
+            tok = tok.unsqueeze(0)
+        self.pos += tok.shape[0]
         return self.model.step(tok, self.caches)
 
 
@@ -76,16 +84,19 @@ class InferenceEngine:
     def decode(self, ids) -> str:
         return self.vocab.decode(list(ids))
 
-    def new_session(self) -> Session:
-        return Session(self.model, self.device)
+    def new_session(self, batch: int = 1) -> Session:
+        return Session(self.model, self.device, batch=batch)
 
     def prefill(self, session: Session, ids: list[int]) -> torch.Tensor:
-        """喂入 [SOS] + ids，返回最后一个位置的 logits [V]。"""
-        logits = None
-        for t in [SOS] + ids:
-            logits = session.step(t)
-        if logits is None:
-            logits = session.step(SOS)
+        """喂入 [SOS] + ids，返回最后一个位置的 logits [V]。
+
+        模型自带 prefill（如 LlamaLM）时一次前向算完；否则回退逐 token step
+        （Helix 的 SSM 状态无法从全量前向导出，只能递推）。
+        """
+        tokens = [SOS] + list(ids)
+        tok = torch.tensor([tokens], dtype=torch.long, device=self.device)
+        logits = prefill_logits(self.model, tok, session.caches)
+        session.pos += tok.shape[1]
         return logits[0]
 
     # ------------------------------------------------------------ 生成

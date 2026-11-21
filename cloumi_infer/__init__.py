@@ -5,6 +5,8 @@
 
 from .config import ModelConfig
 from .engine import InferenceEngine, GenerationResult
+from .llama import LlamaConfig, LlamaLM
+from .model_base import CausalLM, prefill_logits
 from .registry import load_model, load_vocab, LoadedModel
 from .sampling import SamplingConfig, Sampler, PAD, UNK, SOS, EOS
 from .tokenizer import ChineseVocab, ByteVocab, BPEVocab
@@ -15,6 +17,10 @@ __all__ = [
     "ModelConfig",
     "InferenceEngine",
     "GenerationResult",
+    "LlamaConfig",
+    "LlamaLM",
+    "CausalLM",
+    "prefill_logits",
     "load_model",
     "load_vocab",
     "LoadedModel",
