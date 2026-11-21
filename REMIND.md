@@ -308,3 +308,25 @@ onnxruntime）。本机仍无 CUDA，CUDA 路径测试需 `skipif`。
   `--backend {torch,aether,auto}`。CUDA：`tests/test_aether_cuda.py`（无设备
   skip）与 `scripts/verify_aetherflow_cuda.py`（真机 `fallback=False` 校验，
   Llama/Helix 对拍 + 最大误差）。全量 87 passed, 3 skipped。
+- 2026-11-21：**M4 KV 分页 + 连续批处理** —— `kv_cache.py`（`PagedKVCache`：
+  块表 allocate/free/append/gather/block_table，int8 对称量化 + `set_scales`，
+  暂作为独立存储层，**未接入 attention**，torch 路径仍用连续 KV）；
+  `scheduler.py`（`ContinuousBatcher`：动态 add/cancel、超 `max_seq` 显式抢占、
+  每条序列独立 `torch.Generator`；批内左侧 pad 有效 KV、右侧追加新 token，
+  `cache["mask"]` 屏蔽 padding、`cache["pos"]` 给出批内各自位置，step 后取尾部
+  `n+1` 个 KV 拆回，无需搬运）。`engine.generate_batch` + `last_batch_stats`；
+  `GenerationResult.finish_reason`（stop/length/preempted/cancelled）；
+  服务端 `BatchRunner`（窗口聚合 + Future）与 `--batch-mode/--max-batch/--max-seq`；
+  服务请求体透传 `allowed_ids`。
+  三个坑（已修，勿重犯）：
+  1) `cache["pos"]` 为 `[B]` 时必须先 `view(-1,1)` 再喂 RoPE；否则 S==1 时
+     1D 被当成 `[L]`，query 广播成 `[B,H,B,hd]`，SDPA 直接报形状不符。
+  2) 批内 step 后拆回 KV 的切片起点是 `grown - n - 1`（含新 token），
+     少减 1 会丢一个 KV 且 `len` 与实际长度不一致，越解越偏。
+  3) 单条 standard 路径原来吃了**两个 SOS**（`_stream` 拼一次、`engine.prefill`
+     再加一次），与 silent-dash/early-rise 不一致；`_standard_tokens` 改为直接
+     `prefill_logits`，这是 generate 与 generate_batch 能逐位对齐的前提。
+  Helix 因 SSM 状态带标量 `pos` 无法批内对齐，靠
+  `supports_batched_decode` 自动串行（`stats["serial"]=True`），不做静默降级。
+  新增 `tests/test_scheduler.py` 5 条（批/单一致、动态增删取消无泄漏、抢占、
+  分页跨块读写、块耗尽抛错）。全量 92 passed, 3 skipped。

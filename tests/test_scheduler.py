@@ -1,0 +1,141 @@
+"""M4 验收：分页 KV、连续批处理一致性、动态增删、抢占。"""
+
+import pytest
+import torch
+
+from cloumi_infer.engine import InferenceEngine
+from cloumi_infer.kv_cache import PagedCacheFullError, PagedKVCache
+from cloumi_infer.llama import LlamaConfig, LlamaLM
+from cloumi_infer.sampling import SamplingConfig
+from cloumi_infer.scheduler import ContinuousBatcher
+from cloumi_infer.tokenizer import ByteVocab
+
+_VOCAB = 260  # ByteVocab：256 字节 + 4 特殊 token
+
+_CFG = dict(vocab_size=_VOCAB, hidden_size=32, num_layers=2, num_heads=4,
+            num_kv_heads=2, head_dim=8, intermediate_size=64,
+            max_position=96)
+
+
+def _engine():
+    torch.manual_seed(0)
+    model = LlamaLM(LlamaConfig(**_CFG))
+    model.eval()
+    return InferenceEngine(model, ByteVocab(), device="cpu", vocab_size=_VOCAB)
+
+
+def _greedy(max_tokens=6, min_gen=0):
+    return SamplingConfig(temperature=0.0, rep_penalty=1.0, min_p=0.0,
+                          ban_leading_punct=False, max_tokens=max_tokens,
+                          min_gen=min_gen)
+
+
+def _tokens(result):
+    return [s["tok"] for s in result.steps]
+
+
+# ------------------------------------------------------------------ 批处理
+
+def test_batch_matches_single_sequence():
+    """批内每步 position / padding mask 正确时，应与逐条生成逐 token 一致。"""
+    eng = _engine()
+    cfg = _greedy(max_tokens=6, min_gen=6)
+    prompts = ["ab", "", "hello"]
+
+    singles = [_tokens(eng.generate(p, cfg, return_steps=True))
+               for p in prompts]
+
+    outs = eng.generate_batch(prompts, [cfg] * len(prompts), max_batch=3,
+                              return_steps=True)
+    for expect, got in zip(singles, outs):
+        assert _tokens(got) == expect
+    assert eng.last_batch_stats["max_batch_seen"] == 3
+    assert eng.last_batch_stats["serial"] is False
+
+    with pytest.raises(ValueError):
+        eng.generate_batch(["a"], [SamplingConfig(decode_mode="silent-dash")])
+
+
+def test_dynamic_add_and_cancel_no_leak():
+    """入队/取消/再次入队后状态必须收干净，不允许残留活跃序列。"""
+    eng = _engine()
+    cfg = _greedy(max_tokens=5, min_gen=4)
+    batcher = ContinuousBatcher(eng.model, eng.vocab, _VOCAB, max_batch=3)
+
+    r1 = batcher.add([5, 6], cfg)
+    r2 = batcher.add([7], cfg)
+    assert batcher.cancel(r2)
+    out = batcher.run()
+
+    assert out[r1].completion_tokens == 5
+    assert out[r1].finish_reason == "length"
+    assert out[r2].finish_reason == "cancelled"
+    assert out[r2].completion_tokens == 0
+
+    r3 = batcher.add([8, 9, 10], cfg)
+    out = batcher.run()
+    assert out[r3].completion_tokens == 5
+
+    assert batcher.stats["added"] == 3
+    assert batcher.stats["finished"] == 3
+    assert batcher.stats["cancelled"] == 1
+    assert batcher._active == {}
+
+
+def test_preempt_when_max_seq_exceeded():
+    """超 max_seq 必须显式抢占并标记，不允许静默截断成空回答。"""
+    eng = _engine()
+    cfg = _greedy(max_tokens=8, min_gen=8)
+    out = eng.generate_batch(["abc"], [cfg], max_batch=1, max_seq=5)[0]
+
+    assert out.finish_reason == "preempted"
+    assert 0 < out.completion_tokens < 8
+    assert eng.last_batch_stats["preempted"] == 1
+
+
+# ------------------------------------------------------------------ 分页 KV
+
+def test_paged_append_gather_across_blocks():
+    cache = PagedKVCache(2, 2, 4, num_blocks=4, block_size=3,
+                         dtype=torch.float32)
+    assert cache.allocate("s", 0) == []
+
+    k = torch.arange(5 * 2 * 4, dtype=torch.float32).reshape(5, 2, 4)
+    v = k + 100.0
+    for t in range(5):                       # 5 token 跨 2 块
+        cache.append("s", 0, k[t], v[t])
+
+    assert cache.length("s") == 5
+    assert len(cache.block_table("s")) == 2  # ceil(5 / 3)
+    gk, gv = cache.gather("s", 0)
+    assert torch.allclose(gk, k) and torch.allclose(gv, v)
+    assert cache.stats()["used_tokens"] == 5
+
+    # int8 量化路径：误差有界，跨块读取形状正确
+    q = PagedKVCache(1, 1, 2, num_blocks=2, block_size=2, dtype=torch.int8)
+    q.allocate("t", 0)
+    q.set_scales(torch.full((1, 1), 0.05), torch.full((1, 1), 0.05))
+    for _ in range(3):
+        q.append("t", 0, torch.ones(1, 1, 2), torch.ones(1, 1, 2))
+    qk, _ = q.gather("t", 0)
+    assert qk.shape == (3, 1, 2) and torch.allclose(qk, torch.ones(3, 1, 2))
+
+    cache.free("s")
+    assert cache.stats()["free_blocks"] == 4
+    assert cache.block_table("s") == []
+
+
+def test_paged_cache_full_raises():
+    cache = PagedKVCache(1, 1, 2, num_blocks=1, block_size=2)
+    cache.allocate("a")
+    cache.append("a", 0, torch.zeros(2, 1, 2), torch.zeros(2, 1, 2))
+
+    with pytest.raises(PagedCacheFullError):
+        cache.append("a", 0, torch.zeros(1, 1, 2), torch.zeros(1, 1, 2))
+    with pytest.raises(PagedCacheFullError):
+        cache.allocate("b", 1)
+
+    # 释放后块可被复用
+    cache.free("a")
+    cache.allocate("b", 1)
+    assert cache.stats()["used_blocks"] == 1

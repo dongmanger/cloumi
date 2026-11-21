@@ -149,12 +149,33 @@ class Sampler:
             return probs
         return probs / total
 
-    def logits_to_token(self, logits: torch.Tensor, gen: Sequence[int]) -> int:
-        """logits [V] -> 下一个 token id。gen 为已生成的 token（含 force_prefix）。"""
-        probs = self.distribution(logits, gen)
+    def _draw(self, probs: torch.Tensor, generator=None) -> int:
         if self.cfg.temperature <= 0:
             return int(probs.argmax().item())
-        return int(torch.multinomial(probs, 1).item())
+        return int(torch.multinomial(probs, 1, generator=generator).item())
+
+    def logits_to_token(self, logits: torch.Tensor, gen: Sequence[int]) -> int:
+        """logits [V] -> 下一个 token id。gen 为已生成的 token（含 force_prefix）。"""
+        return self._draw(self.distribution(logits, gen))
+
+    def safe_token(self, logits: torch.Tensor, gen: Sequence[int],
+                   generator=None) -> int:
+        """采样并把 PAD/UNK/SOS/越界 token 就地屏蔽后重采（最多 8 次）。
+
+        单条解码与连续批处理共用这一份防御，避免两条路径规则漂移。
+        EOS 是合法终止符，必须直接放行。
+        """
+        tok = self._draw(self.distribution(logits, gen), generator)
+        retry = 0
+        while tok != EOS and (tok < 4 or tok >= self.vocab_size):
+            if 0 <= tok < logits.numel():
+                logits[tok] = -float("inf")
+            tok = self._draw(self.distribution(logits, gen), generator)
+            retry += 1
+            if retry >= 8:
+                tok = EOS
+                break
+        return tok
 
     # ---------------------------------------------------- 批处理（[B,V]）
 

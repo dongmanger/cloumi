@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import os
 import queue
@@ -131,6 +132,7 @@ def build_cfg(body: dict, has_context: bool = False) -> SamplingConfig:
     rep = body.get("repetition_penalty")
     if rep is None:
         rep = body.get("rep_penalty")
+    allowed = body.get("allowed_ids")
     return SamplingConfig(
         temperature=temperature,
         top_k=int(body.get("top_k") or 0),
@@ -145,6 +147,8 @@ def build_cfg(body: dict, has_context: bool = False) -> SamplingConfig:
         decode_mode=str(body.get("decode_mode") or "standard"),
         gamma=int(body.get("gamma") or 4),
         early_threshold=_num(body, "early_threshold", 0.9),
+        # 约束解码白名单（Kernifer 协议层）：None = 不约束
+        allowed_ids=(None if allowed is None else [int(t) for t in allowed]),
     )
 
 
@@ -157,6 +161,9 @@ def _usage(r: GenerationResult) -> dict:
 
 
 def _finish_reason(r: GenerationResult, cfg: SamplingConfig) -> str:
+    # 调度器的终止原因优先（preempted/cancelled 都按长度截断上报）
+    if r.finish_reason in ("length", "preempted", "cancelled"):
+        return "length"
     return "length" if r.completion_tokens >= cfg.max_tokens else "stop"
 
 
@@ -173,13 +180,79 @@ def _chunk(rid, created, model, delta, finish=None, usage=None) -> str:
     return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
 
 
+class BatchRunner:
+    """连续批处理执行器：后台线程把短窗口内的请求聚成一批，一次前向推进。
+
+    同批必须是同一个 engine（cache 结构一致才能拼 batch）；不同模型的请求
+    放回队列等下一批，不会被静默拼成一批。
+    """
+
+    def __init__(self, max_batch: int = 8, max_seq: int = 2048,
+                 window_ms: float = 5.0):
+        self.max_batch = max(1, int(max_batch))
+        self.max_seq = max(1, int(max_seq))
+        self.window_s = max(0.0, float(window_ms) / 1000.0)
+        self._q: queue.Queue = queue.Queue()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+        self.stats = {"batches": 0, "requests": 0, "max_batch": 0}
+
+    def submit(self, entry: "ModelEntry", prompt: str, cfg: SamplingConfig,
+               debug: bool = False) -> concurrent.futures.Future:
+        fut: concurrent.futures.Future = concurrent.futures.Future()
+        self._q.put((entry, prompt, cfg, debug, fut))
+        return fut
+
+    def _loop(self) -> None:
+        while True:
+            group = [self._q.get()]
+            deferred = []
+            deadline = time.perf_counter() + self.window_s
+            while len(group) < self.max_batch:
+                timeout = deadline - time.perf_counter()
+                if timeout <= 0:
+                    break
+                try:
+                    item = self._q.get(timeout=timeout)
+                except queue.Empty:
+                    break
+                if item[0] is group[0][0]:
+                    group.append(item)
+                else:
+                    deferred.append(item)
+            for item in deferred:
+                self._q.put(item)
+            entry = group[0][0]
+            try:
+                results = entry.engine.generate_batch(
+                    [g[1] for g in group], [g[2] for g in group],
+                    max_batch=len(group), max_seq=self.max_seq,
+                    return_steps=any(g[3] for g in group))
+                for g, r in zip(group, results):
+                    g[4].set_result(r)
+                self.stats["batches"] += 1
+                self.stats["requests"] += len(group)
+                self.stats["max_batch"] = max(self.stats["max_batch"],
+                                              len(group))
+            except BaseException as e:  # noqa: BLE001 - 必须送回请求线程
+                for g in group:
+                    g[4].set_exception(e)
+
+
 # ---------------------------------------------------------------- 应用
 
 def create_app(entries: dict, gate: Optional[Gate] = None,
-               rag: Optional[RagFlow] = None) -> FastAPI:
+               rag: Optional[RagFlow] = None, max_batch: int = 1,
+               max_seq: int = 2048, batch_mode: str = "serial") -> FastAPI:
     app = FastAPI(title="CloumiInfer", version="0.1.0")
     gate = gate or Gate()
     default_model = next(iter(entries), None)
+    batch_mode = str(batch_mode or "serial").lower()
+    if batch_mode not in ("serial", "batched"):
+        raise ValueError(f"batch_mode 只能是 serial / batched，收到 {batch_mode}")
+    # 只有显式开启 batched 才启后台批处理线程；默认 serial 行为完全不变
+    runner = (BatchRunner(max_batch=max_batch, max_seq=max_seq)
+              if batch_mode == "batched" else None)
 
     def pick(name):
         if name and name in entries:
@@ -191,6 +264,11 @@ def create_app(entries: dict, gate: Optional[Gate] = None,
         return {
             "status": "ok" if entries else "empty",
             "max_queue": gate.max_queue,
+            "batch": {
+                "mode": batch_mode,
+                "max_batch": runner.max_batch if runner else 1,
+                "stats": dict(runner.stats) if runner else {},
+            },
             "models": [
                 {"id": k, "params": v.params, "ckpt": v.ckpt}
                 for k, v in entries.items()
@@ -356,11 +434,24 @@ def create_app(entries: dict, gate: Optional[Gate] = None,
                 _sse(entry, prompt, cfg, rid, created, entry.name, sentences),
                 media_type="text/event-stream", headers=headers)
 
-        try:
-            r = await _blocking(entry, prompt, cfg, debug)
-        except Exception as e:  # 闸门已在 _generate_sync 释放
-            return JSONResponse({"error": f"{type(e).__name__}: {e}"},
-                                status_code=500)
+        # 批处理只接 standard 解码；silent-dash / early-rise 是单序列算法，
+        # 显式回退到串行路径（流式亦然）。
+        use_batch = runner is not None and cfg.decode_mode == "standard"
+        if use_batch:
+            try:
+                fut = runner.submit(entry, prompt, cfg, debug)
+                r = await asyncio.wrap_future(fut)
+            except Exception as e:
+                return JSONResponse({"error": f"{type(e).__name__}: {e}"},
+                                    status_code=500)
+            finally:
+                gate.leave()
+        else:
+            try:
+                r = await _blocking(entry, prompt, cfg, debug)
+            except Exception as e:  # 闸门已在 _generate_sync 释放
+                return JSONResponse({"error": f"{type(e).__name__}: {e}"},
+                                    status_code=500)
         if sentences:
             r.text = ground_answer(r.text, sentences)
         return _response(rid, created, entry.name, r.text, r, cfg, debug,

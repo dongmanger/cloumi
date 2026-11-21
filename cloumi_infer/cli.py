@@ -388,9 +388,12 @@ def _cmd_serve(args) -> int:
         print(f"[rag] 知识条目 {len(rag.kb)} 条，自动启用阈值 {args.rag_threshold}",
               flush=True)
 
-    app = create_app(entries, Gate(args.max_queue), rag)
+    app = create_app(entries, Gate(args.max_queue), rag,
+                     max_batch=args.max_batch, max_seq=args.max_seq,
+                     batch_mode=args.batch_mode)
     print(f"[serve] http://{args.host}:{args.port}  模型={list(entries)}  "
-          f"排队上限={args.max_queue}", flush=True)
+          f"排队上限={args.max_queue}  batch={args.batch_mode}"
+          f"(max_batch={args.max_batch})", flush=True)
     uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
     return 0
 
@@ -505,6 +508,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--port", type=int, default=8000)
     p_serve.add_argument("--max-queue", type=int, default=8,
                          help="除执行中的 1 个外允许排队的请求数，超出返回 429")
+    p_serve.add_argument("--batch-mode", choices=("serial", "batched"),
+                         default="serial",
+                         help="batched=后台线程连续批处理（非流式），"
+                              "serial=逐条执行（默认，行为不变）")
+    p_serve.add_argument("--max-batch", type=int, default=1,
+                         help="连续批处理每步最多合并的序列数（仅 batched 生效）")
+    p_serve.add_argument("--max-seq", type=int, default=2048,
+                         help="单序列 KV 容量上限；超出即抢占（不上报空回答）")
     p_serve.add_argument("--knowledge", default=None,
                          help="知识库目录（启用 RAG）；不填则关闭")
     p_serve.add_argument("--rag-threshold", type=float, default=0.7)

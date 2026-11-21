@@ -27,6 +27,8 @@ class GenerationResult:
     steps: list = field(default_factory=list)
     decode_mode: str = "standard"
     decode_stats: dict = field(default_factory=dict)
+    # stop / length / preempted / cancelled（批处理抢占时不留空回答）
+    finish_reason: str = "stop"
 
 
 class Session:
@@ -75,6 +77,8 @@ class InferenceEngine:
         if draft is not None:
             draft.eval()
         self.model.eval()
+        # 最近一次 generate_batch 的调度统计（批大小 / 抢占 / 串行回退）
+        self.last_batch_stats: dict = {}
 
     # ------------------------------------------------------------ 基础
 
@@ -123,25 +127,22 @@ class InferenceEngine:
     @torch.no_grad()
     def _standard_tokens(self, prompt_ids: list[int], init_gen: list[int],
                          cfg: SamplingConfig, sampler: Sampler):
-        """标准解码：增量 Session 逐 token 选择。"""
+        """标准解码：增量 Session 逐 token 选择。
+
+        prompt_ids 已含 SOS（_stream 统一拼好，silent-dash / early-rise 也用
+        同一份），因此这里直接喂模型，不能再走 self.prefill（它会再加一个
+        SOS，导致 standard 路径的输入与其它解码路径不一致）。
+        """
         session = self.new_session()
-        logits = self.prefill(session, prompt_ids)
+        ids_t = torch.tensor([list(prompt_ids)], dtype=torch.long,
+                             device=self.device)
+        logits = prefill_logits(self.model, ids_t, session.caches)[0]
+        session.pos += ids_t.shape[1]
         gen = list(init_gen)
         for _ in range(cfg.max_tokens):
-            tok = sampler.logits_to_token(logits, gen)
-
-            # 特殊 token 防御：PAD/UNK/SOS/越界就地屏蔽后重采样，不能只 continue
-            # （否则 logits 不变会死循环）。EOS 是合法终止符，必须直接放行。
-            retry = 0
-            while tok != EOS and (tok < 4 or tok >= self.vocab_size):
-                if 0 <= tok < logits.numel():
-                    logits[tok] = -float("inf")
-                tok = sampler.logits_to_token(logits, gen)
-                retry += 1
-                if retry >= 8:
-                    tok = EOS
-                    break
-
+            # PAD/UNK/SOS/越界的屏蔽与重采由 sampler.safe_token 统一实现，
+            # 与连续批处理共用同一份防御。
+            tok = sampler.safe_token(logits, gen)
             if tok == EOS:
                 return
 
@@ -221,6 +222,46 @@ class InferenceEngine:
             decode_stats=stats,
         )
         yield {"__result__": result}
+
+    # ------------------------------------------------------------ 批处理
+
+    @torch.no_grad()
+    def generate_batch(self, prompts, cfgs=None, max_batch: int = 8,
+                       max_seq: int = 2048, return_steps: bool = False) -> list:
+        """连续批处理：一次前向推进多条请求，返回与 prompts 同序的结果。
+
+        限制（显式，不做隐式降级）：
+        - 只支持 standard 解码；silent-dash / early-rise 是单序列算法，
+          请逐条调用 generate()；
+        - 模型不支持真批时（Helix 的 SSM 状态带标量 pos）调度器自动串行，
+          结果与逐条 generate 一致，只是并发度不提升（见 last_batch_stats）。
+        """
+        from .scheduler import ContinuousBatcher
+
+        prompts = list(prompts)
+        if not prompts:
+            return []
+        cfgs = list(cfgs) if cfgs is not None else [None] * len(prompts)
+        if len(cfgs) != len(prompts):
+            raise ValueError(
+                f"cfgs 长度 {len(cfgs)} 与 prompts {len(prompts)} 不一致")
+
+        batcher = ContinuousBatcher(
+            self.model, self.vocab, self.vocab_size, device=self.device,
+            max_batch=max_batch, max_seq=max_seq, return_steps=return_steps)
+        rids = []
+        for prompt, raw in zip(prompts, cfgs):
+            cfg = (raw or SamplingConfig()).normalized()
+            if cfg.decode_mode != "standard":
+                raise ValueError(
+                    f"generate_batch 只支持 standard 解码，收到 {cfg.decode_mode}；"
+                    "silent-dash / early-rise 请逐条 generate()")
+            ids = self.encode(prompt)
+            prefix = self.encode(cfg.force_prefix) if cfg.force_prefix else []
+            rids.append(batcher.add(ids, cfg, prefix=prefix))
+        out = batcher.run()
+        self.last_batch_stats = dict(batcher.stats)
+        return [out[r] for r in rids]
 
     # ------------------------------------------------------------ 基准
 

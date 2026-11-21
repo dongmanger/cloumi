@@ -160,10 +160,14 @@ class RotaryEmbedding(nn.Module):
         )
 
     def forward(self, positions: torch.Tensor):
-        """positions [L] 整数 -> (cos, sin)，各 [L, head_dim]（float32）。"""
+        """positions [...] 整数 -> (cos, sin)，形状 [...] + [head_dim]（float32）。
+
+        1D（[L]，单序列）与 2D（[B,S]，批内各序列位置不同）都支持；
+        连续批处理必须走 2D，否则所有序列会共用同一组位置。
+        """
         inv = self.inv_freq.to(device=positions.device, dtype=torch.float32)
-        freqs = torch.outer(positions.to(torch.float32), inv)      # [L, hd/2]
-        emb = torch.cat([freqs, freqs], dim=-1)                   # [L, hd]
+        freqs = positions.to(torch.float32).unsqueeze(-1) * inv     # [..., hd/2]
+        emb = torch.cat([freqs, freqs], dim=-1)                     # [..., hd]
         return emb.cos(), emb.sin()
 
 
@@ -174,10 +178,17 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
 
 
 def apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    """x: [B, H, L, hd]；cos/sin: [L, hd]（float32，按 x 的精度对齐）。"""
-    cos = cos.unsqueeze(0).unsqueeze(0).to(x.dtype)
-    sin = sin.unsqueeze(0).unsqueeze(0).to(x.dtype)
-    return x * cos + _rotate_half(x) * sin
+    """x: [B, H, L, hd]；cos/sin: [L, hd] 或 [B, L, hd]（float32，按 x 精度对齐）。"""
+    if cos.dim() == 2:
+        cos = cos.unsqueeze(0).unsqueeze(0)
+        sin = sin.unsqueeze(0).unsqueeze(0)
+    elif cos.dim() == 3:
+        cos = cos.unsqueeze(1)
+        sin = sin.unsqueeze(1)
+    else:
+        raise ValueError(
+            f"cos/sin 形状应为 [L,hd] 或 [B,L,hd]，收到 {tuple(cos.shape)}")
+    return x * cos.to(x.dtype) + _rotate_half(x) * sin.to(x.dtype)
 
 
 class LlamaAttention(nn.Module):
@@ -218,11 +229,26 @@ class LlamaAttention(nn.Module):
             k = k.repeat_interleave(self.n_rep, dim=1)
             v = v.repeat_interleave(self.n_rep, dim=1)
 
-        # S == 1（增量解码）无需 mask；S > 1 时显式构造因果掩码。
-        # 显式 mask 的因果边界是「query i 可看 kv 索引 <= kv_len - S + i」，
-        # 因此从非空 cache 续算分块 prefill 也正确（is_causal 只覆盖空 cache）。
+        # 因果边界：query i 可看 kv 索引 <= kv_len - S + i。
+        # 连续批处理时各序列有效长度不同：cache["mask"]（[B, kv_len] bool，
+        # True=有效）屏蔽左侧 padding，保证与单条解码逐位一致。
+        kv_mask = None if cache is None else cache.get("mask")
         attn_mask = None
-        if S > 1:
+        if kv_mask is not None:
+            kv_mask = kv_mask.to(torch.bool)
+            if kv_mask.shape[1] < kv_len:      # 新 token 恒有效，右补 True
+                pad = torch.ones(kv_mask.shape[0], kv_len - kv_mask.shape[1],
+                                 dtype=torch.bool, device=kv_mask.device)
+                kv_mask = torch.cat([kv_mask, pad], dim=1)
+            attn_mask = kv_mask[:, None, None, :]
+            if S > 1:
+                qi = torch.arange(S, device=x.device)
+                kj = torch.arange(kv_len, device=x.device)
+                causal = kj.unsqueeze(0) <= (kv_len - S + qi).unsqueeze(1)
+                attn_mask = attn_mask & causal.view(1, 1, S, kv_len)
+        elif S > 1:
+            # S == 1（增量解码）无需 mask；S > 1 时显式构造因果掩码，
+            # 使从非空 cache 续算分块 prefill 也正确（is_causal 只覆盖空 cache）。
             qi = torch.arange(S, device=x.device)
             kj = torch.arange(kv_len, device=x.device)
             attn_mask = (kj.unsqueeze(0) <= (kv_len - S + qi).unsqueeze(1))
@@ -268,6 +294,10 @@ class LlamaBlock(nn.Module):
 class LlamaLM(nn.Module):
     """Llama 主模型；接口与 HelixLM 对齐，供 InferenceEngine 统一驱动。"""
 
+    # 连续批处理能力：cache 可按 batch 维拼装（位置用 cache["pos"]、
+    # padding 用 cache["mask"] 表达）。Helix 的 SSM 状态带标量 pos，不支持。
+    supports_batched_decode = True
+
     def __init__(self, config: LlamaConfig):
         super().__init__()
         act = (config.hidden_act or "silu").lower()
@@ -307,8 +337,21 @@ class LlamaLM(nn.Module):
         if ids.dim() != 2:
             raise ValueError(f"LlamaLM 需要 ids 形状 [B,S]，收到 {tuple(ids.shape)}")
         B, S = ids.shape
-        pos0 = 0 if not caches else int(caches[0].get("len", 0))
-        positions = torch.arange(pos0, pos0 + S, device=ids.device)
+        # 单序列：位置由 cache 长度推出；批处理：cache["pos"] 给出每序列的
+        # 下一位置（[B] 或 [B,S]），由调度器在拼 batch 时写入。
+        pos = None if not caches else caches[0].get("pos")
+        if pos is not None:
+            pos = pos.to(device=ids.device, dtype=torch.long)
+            if pos.dim() == 1:
+                # 必须保留 batch 维：否则 [B] 会被 RoPE 当成 [L]，
+                # S==1 时把 query 广播成 [B,H,B,hd]（批处理严重错误）
+                pos = pos.view(-1, 1)
+                if S > 1:
+                    pos = pos + torch.arange(S, device=ids.device)
+            positions = pos
+        else:
+            pos0 = 0 if not caches else int(caches[0].get("len", 0))
+            positions = torch.arange(pos0, pos0 + S, device=ids.device)
         cos, sin = self.rotary(positions)
 
         h = self.tok_emb(ids)
