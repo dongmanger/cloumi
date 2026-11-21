@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from cloumi_infer.engine import InferenceEngine
+from cloumi_infer.helix import HelixLM
 from cloumi_infer.kv_cache import PagedCacheFullError, PagedCacheList, PagedKVCache
 from cloumi_infer.llama import LlamaConfig, LlamaLM
 from cloumi_infer.sampling import SamplingConfig
@@ -172,6 +173,71 @@ def test_paged_cache_list_matches_continuous_kv():
                               atol=1e-5, rtol=1e-4)
     pool.free("s")
     assert pool.stats()["used_blocks"] == 0
+
+
+# ------------------------------------------------- SSM（Helix）批内状态拼装
+
+_HELIX = dict(vocab_size=_VOCAB, embed=32, num_layers=2, max_seq=64,
+              dropout=0.0, d_state=8, window=8, n_heads=4,
+              use_memory=True, n_mem_dyn=8, mem_stride=2)
+
+
+def _helix():
+    torch.manual_seed(0)
+    model = HelixLM(**_HELIX)
+    model.eval()
+    return model
+
+
+def test_helix_batched_step_matches_per_sequence():
+    """不同位置的序列合批后，逐条 logits 必须与单独 step 一致。"""
+    from cloumi_infer.scheduler import Sequence
+
+    model = _helix()
+    cfg = _greedy()
+
+    def _caches():
+        return model.create_cache(batch=1), model.create_cache(batch=1)
+
+    # 单独路径：prompt 长度不同，绝对位置不同
+    ca, cb = _caches()
+    with torch.no_grad():
+        model.prefill(torch.tensor([[1, 2, 3]]), ca)
+        model.prefill(torch.tensor([[4, 5, 6, 7, 8]]), cb)
+        la = model.step(torch.tensor([9]), ca)
+        lb = model.step(torch.tensor([10]), cb)
+
+    # 合批路径：同一 token 同时推进
+    ca, cb = _caches()
+    with torch.no_grad():
+        model.prefill(torch.tensor([[1, 2, 3]]), ca)
+        model.prefill(torch.tensor([[4, 5, 6, 7, 8]]), cb)
+    batcher = ContinuousBatcher(model, ByteVocab(), _VOCAB, max_batch=2)
+    seqs = [Sequence("a", [1, 2, 3], cfg, cache=ca),
+            Sequence("b", [4, 5, 6, 7, 8], cfg, cache=cb)]
+    with torch.no_grad():
+        lg = batcher._batched_step_ssm(seqs, torch.tensor([[9], [10]]))
+
+    assert torch.allclose(lg[0], la[0], atol=1e-5, rtol=1e-4)
+    assert torch.allclose(lg[1], lb[0], atol=1e-5, rtol=1e-4)
+
+
+def test_helix_batch_matches_single_sequence():
+    """端到端：不同长度 prompt 合批生成，与逐条贪心输出逐 token 相同。"""
+    eng = InferenceEngine(_helix(), ByteVocab(), device="cpu",
+                          vocab_size=_VOCAB)
+    cfg = _greedy(max_tokens=6, min_gen=6)
+    prompts = ["ab", "", "hello world"]
+
+    singles = [_tokens(eng.generate(p, cfg, return_steps=True))
+               for p in prompts]
+    outs = eng.generate_batch(prompts, [cfg] * len(prompts),
+                              max_batch=3, return_steps=True)
+
+    for expect, got in zip(singles, outs):
+        assert _tokens(got) == expect
+    assert eng.last_batch_stats["serial"] is False
+    assert eng.last_batch_stats["max_batch_seen"] == 3
 
 
 def test_generate_batch_paged_matches_continuous():

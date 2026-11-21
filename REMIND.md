@@ -547,7 +547,30 @@ onnxruntime）。本机仍无 CUDA，CUDA 路径测试需 `skipif`。
   7) 接入面：`SamplingConfig.structured`；CLI `--regex/--json-schema/--json-object/
      --grammar/--seq-seed/--deterministic`；OpenAI 服务识别 `response_format`
      （`json_object` / `json_schema.json_schema.schema`）与原生 `structured`。
-- 当前测试基线：**137 passed, 4 skipped**（共 141 项）。
+- 当前测试基线：**139 passed, 4 skipped**（共 143 项）。
+
+### Helix（SSM）连续批处理：固定状态拼批
+
+- 事实校正：Helix 没有增长型 KV。`create_cache` 只有 `ssm [B,D,N]`、
+  窗口 `k/v [B,H,W,hd]`、`pos`、`mem_k/v [B,M,D]`、`mem_w/mem_n`，大小与序列长度无关；
+  Nucleus 侧与 C 内核也是同一套固定状态。分页 KV / KV 卸载 / PagedAttention 只对
+  Llama 系成立，不要套到 SSM 上。
+- 批内位置：`pos` 从 int 改为 `[B]` long 张量（`create_cache` 建立）；
+  `_window_attn_step` 的 RoPE 用 `[B,1,half]`、窗口 mask 用 `[B,W]`；
+  `memory.step` 的 stride 写入改为按行 `nonzero` 索引；`mem_w/mem_n` 同样是 `[B]`；
+  pfc 慢状态计数改成 `[B,1]` 均值，批内步数可以不同。
+- 兼容：`Block.forward`（分块 prefill）要求批内位置一致，不一致显式抛
+  `ValueError`，避免静默算错 mask。
+- scheduler：新增 `_batched_step_ssm`，只沿 batch 维 cat 固定状态
+  （`ssm/k/v/mem_k/mem_v/pfc_sum/pfc_n/prev_x`），`pos/mem_w/mem_n` 拼成 `[B]`；
+  `mod` 等模型级状态整批共享。engram（`hist`）与 MSM（`pend`）无法按行对齐，
+  检测到就回退逐条 step，结果正确、仅少一次合批。
+- 模型声明：`HelixLM.supports_batched_decode = True`、`batched_decode_kind = "ssm"`，
+  scheduler 据此分流；Llama 分支（KV 左 pad + mask + 步后裁剪）完全不动。
+- 验证：`test_helix_batched_step_matches_per_sequence`（不同 prompt 长度、含动态记忆，
+  合批 logits 与逐条一致 1e-5）、`test_helix_batch_matches_single_sequence`
+  （三条不同长度 prompt 端到端逐 token 一致，`max_batch_seen == 3`、`serial=False`）。
+- 下一步（未做）：状态快照前缀缓存（`hash(prefix) → 固定状态 clone`）与多 worker 路由。
 
 ## WSL + AMD 显卡实测（2026-11-21）
 

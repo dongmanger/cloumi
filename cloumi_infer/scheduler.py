@@ -278,6 +278,9 @@ class ContinuousBatcher:
             self._flush_paged(seqs[0])
             return logits
 
+        if getattr(self.model, "batched_decode_kind", "") == "ssm":
+            return self._batched_step_ssm(seqs, tok)
+
         lens = [int(s.cache[0]["k"].shape[2]) for s in seqs]
         max_len = max(lens)
         merged = []
@@ -313,6 +316,58 @@ class ContinuousBatcher:
                 s.cache[layer]["len"] = n + 1
                 s.cache[layer].pop("mask", None)
                 s.cache[layer].pop("pos", None)
+            s.pos += 1
+        return logits
+
+    # SSM 模型的逐序列状态：大小固定，合批只需沿 batch 维 cat
+    _SSM_BATCH_KEYS = ("ssm", "k", "v", "mem_k", "mem_v",
+                       "pfc_sum", "pfc_n", "prev_x")
+
+    def _batched_step_ssm(self, seqs, tok) -> torch.Tensor:
+        """SSM 合批：固定状态拼装，绝对位置按序列分别传入。
+
+        与 Transformer 的区别：窗口 KV 不随长度增长，无需 pad/mask，也无需
+        步后裁剪。engram 的 n-gram 历史与 MSM 的待写入状态无法按行对齐，
+        这两种配置下回退逐条 step（结果正确，仅少一次合批）。
+        """
+        base = seqs[0].cache
+        for c in base:
+            if "hist" in c or c.get("pend") is not None:
+                outs = []
+                for i, s in enumerate(seqs):
+                    outs.append(self.model.step(tok[i:i + 1], s.cache))
+                    s.pos += 1
+                return torch.cat(outs, dim=0)
+
+        merged = []
+        for layer, ref in enumerate(base):
+            m = {}
+            for key in self._SSM_BATCH_KEYS:
+                if key in ref:
+                    m[key] = torch.cat([s.cache[layer][key] for s in seqs], dim=0)
+            # 位置/计数是 [1] 张量（旧检查点可能是 int），统一拼成 [B]
+            for key in ("pos", "mem_w", "mem_n"):
+                if key in ref:
+                    m[key] = torch.cat([
+                        torch.as_tensor(s.cache[layer][key], dtype=torch.long,
+                                        device=tok.device).reshape(-1)
+                        for s in seqs])
+            for key, val in ref.items():
+                if key not in m:
+                    m[key] = val        # 模型级状态（如 mod），整批共享
+            merged.append(m)
+
+        logits = self.model.step(tok, merged)
+
+        for i, s in enumerate(seqs):
+            for layer, m in enumerate(merged):
+                out = {}
+                for key, val in m.items():
+                    if key in self._SSM_BATCH_KEYS or key in ("pos", "mem_w", "mem_n"):
+                        out[key] = val[i:i + 1].contiguous()
+                    else:
+                        out[key] = val
+                s.cache[layer] = out
             s.pos += 1
         return logits
 

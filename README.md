@@ -340,7 +340,7 @@ Qwen3-0.6B / RX 7650 GRE / cap=64 / 生成 32 token（端到端，含采样）�
 | `CLOUMI_COMPILE=1` | 对 `model.step` 调 `torch.compile(mode="reduce-overhead")`；失败自动回退 eager 并 warning | CUDA 解码收益明显；CPU 易反复重编译，ROCm 上 `reduce-overhead` 会直接失败 |
 | `CLOUMI_STATIC_KV=<cap>` | 预分配定长 KV（原地写入，位置用张量表示），形状不随步数变化；超容量自动回退动态缓存 | 单序列 decode；多序列 / 长上下文仍走动态或分页 KV |
 | `CLOUMI_GRAPH=1` | 把静态 KV 下的单 token step 录成 CUDA Graph，每步只 replay | 需同时开 `CLOUMI_STATIC_KV`；仅 CUDA/ROCm，图绑定当次 batch 与容量 |
-| `serve --batch-mode batched --max-batch N` | 连续批处理，多条请求共用一次前向 | Llama 真批；Helix 的 SSM 状态带标量 pos，自动串行（`last_batch_stats["serial"]`） |
+| `serve --batch-mode batched --max-batch N` | 连续批处理，多条请求共用一次前向 | Llama 走 KV 拼批；Helix 走固定状态拼批（`batched_decode_kind="ssm"`），engram / MSM 配置下自动回退串行 |
 | `generate_batch(..., paged=True)` | KV 存进分页块池（`PagedKVCache`），容量可精确核算；每步 gather 成连续视图 | 长上下文 / 需要块级回收；强制串行，CPU 上比连续 KV 慢 |
 | `--quant int8/int4` | 仅权重量化，降低常驻内存与读带宽 | 见上节限制；不减少计算量 |
 
@@ -425,4 +425,4 @@ python -m pytest tests -q
 （含 Helix hadamard/route_gate/rwkv_cm）、并行 prefill 与分页 KV 一致性、INT8/INT4
 量化误差、HLM 步进优化回归、结构化约束（regex/JSON Schema/EBNF 自动机与掩码时机）、
 batch-invariant 采样、C 导出与部署校验。
-当前共 141 项：137 通过，4 项需 CUDA / 可选依赖而跳过。
+当前共 143 项：139 通过，4 项需 CUDA / 可选依赖而跳过。

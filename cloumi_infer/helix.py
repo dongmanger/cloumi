@@ -521,21 +521,38 @@ class MemorySlots(B.nn.Module):
         if self.n_dyn > 0:
             mem_k = cache["mem_k"]                                    # [B,M,D]
             mem_v = cache["mem_v"]
-            if cache["pos"] % self.stride == 0:
-                k = self.dyn_k(x)
-                v = self.dyn_v(x)
-                w = cache["mem_w"]
-                mem_k[:, w] = k
-                mem_v[:, w] = v
-                cache["mem_w"] = (w + 1) % self.n_dyn
-                cache["mem_n"] = min(cache["mem_n"] + 1, self.n_dyn)
+            pos = cache["pos"]
+            if isinstance(pos, int):
+                if pos % self.stride == 0:
+                    k = self.dyn_k(x)
+                    v = self.dyn_v(x)
+                    w = cache["mem_w"]
+                    mem_k[:, w] = k
+                    mem_v[:, w] = v
+                    cache["mem_w"] = (w + 1) % self.n_dyn
+                    cache["mem_n"] = min(cache["mem_n"] + 1, self.n_dyn)
+            else:
+                # 批内各序列的 pos 不同：只有到 stride 边界的行才写入
+                due = pos % self.stride == 0                        # [B] bool
+                rows = due.nonzero(as_tuple=True)[0]
+                if rows.numel():
+                    w = cache["mem_w"]
+                    mem_k[rows, w[rows]] = self.dyn_k(x)[rows]
+                    mem_v[rows, w[rows]] = self.dyn_v(x)[rows]
+                    cache["mem_w"] = (w + due.long()) % self.n_dyn
+                    cache["mem_n"] = B.torch.clamp(
+                        cache["mem_n"] + due.long(), max=self.n_dyn)
             filled = cache["mem_n"]
             dk = mem_k.view(B_, self.n_dyn, H, hd).transpose(1, 2)
             dv = mem_v.view(B_, self.n_dyn, H, hd).transpose(1, 2)
             scores = B.torch.einsum("bhd,bhmd->bhm", q, dk) * scale
-            if filled < self.n_dyn:
-                mask = B.torch.arange(self.n_dyn, device=x.device) >= filled
-                scores = scores.masked_fill(mask[None, None, :], float("-inf"))
+            if isinstance(filled, int):
+                if filled < self.n_dyn:
+                    mask = B.torch.arange(self.n_dyn, device=x.device) >= filled
+                    scores = scores.masked_fill(mask[None, None, :], float("-inf"))
+            elif bool((filled < self.n_dyn).any()):
+                mask = B.torch.arange(self.n_dyn, device=x.device)[None, :] >= filled[:, None]
+                scores = scores.masked_fill(mask[:, None, :], float("-inf"))
             attn = B.F.softmax(scores, dim=-1)
             parts.append(B.torch.einsum("bhm,bhmd->bhd", attn, dv).reshape(B_, D))
 
@@ -832,10 +849,11 @@ class HelixBlock(B.nn.Module):
 
         x: [B, D]  当前 token 输入（x_in）
         k_cache/v_cache: [B, H, W, hd]，按时间升序排列（slot i = 绝对位置 pos-(W-1)+i）
-        pos: 当前 token 的绝对位置（0 起）
+        pos: 当前 token 的绝对位置（0 起）；int 或 [B]（批内各序列可处于不同位置）
         返回 (out: [B, D], k_cache, v_cache)（缓存原地更新后返回）。
         """
         B_, D = x.shape
+        per_seq = not isinstance(pos, int)
         H, KH, hd = self.n_heads, self.kv_heads, self.head_dim
         if self.qkv_rank > 0:
             q = self.q_up(self.q_down(x))
@@ -857,9 +875,14 @@ class HelixBlock(B.nn.Module):
         # RoPE：q/k 都按当前绝对位置 pos 旋转；cache 存已旋转 k，
         # 故 q_pos·k_slot 只依赖相对位置（与训练版 _window_attn 一致）。
         if self.use_rope:
-            pos_t = B.torch.tensor([pos], device=x.device)
-            cos, sin = _rope_embed(pos_t, hd, self.rope_theta, x.device, x.dtype)
-            cos, sin = cos.squeeze(0), sin.squeeze(0)   # [hd//2]
+            if per_seq:
+                # 每条序列按自己的绝对位置旋转：[B,half] -> [B,1,half] 供 [B,H,hd] 广播
+                cos, sin = _rope_embed(pos, hd, self.rope_theta, x.device, x.dtype)
+                cos, sin = cos[:, None, :], sin[:, None, :]
+            else:
+                pos_t = B.torch.tensor([pos], device=x.device)
+                cos, sin = _rope_embed(pos_t, hd, self.rope_theta, x.device, x.dtype)
+                cos, sin = cos.squeeze(0), sin.squeeze(0)   # [hd//2]
             q = _apply_rotary(q, cos, sin)
             k = _apply_rotary(k, cos, sin)
 
@@ -874,8 +897,12 @@ class HelixBlock(B.nn.Module):
         scale = hd ** -0.5
         scores = B.torch.einsum("bhd,bhwd->bhw", q, k_cache) * scale   # [B,H,W]
         idx = B.torch.arange(W, device=x.device)
-        valid = (pos - (W - 1) + idx) >= 0
-        scores = scores.masked_fill(~valid[None, None, :], float("-inf"))
+        if per_seq:
+            valid = (pos[:, None] - (W - 1) + idx[None, :]) >= 0   # [B,W]
+            scores = scores.masked_fill(~valid[:, None, :], float("-inf"))
+        else:
+            valid = (pos - (W - 1) + idx) >= 0
+            scores = scores.masked_fill(~valid[None, None, :], float("-inf"))
         attn = B.F.softmax(scores, dim=-1)              # [B,H,W]
         out = B.torch.einsum("bhw,bhwd->bhd", attn, v_cache)   # [B,H,hd]
         return out.reshape(B_, D), k_cache, v_cache
@@ -929,6 +956,12 @@ class HelixBlock(B.nn.Module):
             xz = self.in_proj(x)                     # [B,T,2*d_inner]
             x_in, z = xz.chunk(2, dim=-1)
         pos0 = cache["pos"]
+        if not isinstance(pos0, int):
+            # 批内张量位置：分块 prefill 要求所有序列处于同一位置，才能共用整段 mask
+            flat = pos0.reshape(-1)
+            if bool((flat != flat[0]).any()):
+                raise ValueError("分块 prefill 要求批内位置一致，请逐序列调用")
+            pos0 = int(flat[0])
         past_k = cache["k"] if pos0 > 0 else None
         past_v = cache["v"] if pos0 > 0 else None
         y_global, h_new = self.ssm(x_in, return_state=True,
@@ -985,11 +1018,17 @@ class HelixBlock(B.nn.Module):
         if self.use_moe:
             rb = None
             if getattr(self, "pfc", None) is not None:
-                # 慢状态用「到当前步的均值」：与训练期累积均值同口径
-                n = cache.get("pfc_n", 0) + 1
-                s = out if cache.get("pfc_sum") is None else cache["pfc_sum"] + out
+                # 慢状态用「到当前步的均值」：与训练期累积均值同口径。
+                # 计数按序列维护（[B,1]），批内各序列步数可以不同。
+                s = cache.get("pfc_sum")
+                n = cache.get("pfc_n")
+                if s is None:
+                    s = out.new_zeros(out.shape[0], 1, out.shape[-1])
+                    n = out.new_zeros(out.shape[0], 1)
+                s = s + out.unsqueeze(1)
+                n = n + 1
                 cache["pfc_sum"], cache["pfc_n"] = s, n
-                rb = self.pfc((s / n).unsqueeze(1))      # [B,1,E]
+                rb = self.pfc(s / n)                     # [B,1,E]
             out = self.moe(out.unsqueeze(1), rb).squeeze(1)   # MoE 期望 [B,T,D]
         if self.use_rwkv_cm:
             r = B.torch.sigmoid(self.cm_r(out))
@@ -1021,6 +1060,11 @@ class HelixBlock(B.nn.Module):
 
 class HelixLM(B.nn.Module):
     """Helix 语言模型（无位置编码 + 独立输出头 + 可选 Engram/Hadamard）。"""
+
+    # 连续批处理：SSM/窗口状态大小固定，可直接沿 batch 维拼装（无增长 KV）。
+    # engram / MSM 带历史或待写入状态，scheduler 会自动回退逐条 step。
+    supports_batched_decode = True
+    batched_decode_kind = "ssm"
 
     def __init__(self, vocab_size, embed, num_layers, max_seq, dropout,
                  d_state=16, n_scales=2, window=16, n_heads=4, expand=1, qkv_rank=None,
@@ -1280,15 +1324,16 @@ class HelixLM(B.nn.Module):
                 "ssm": B.torch.zeros(batch, D, N, device=dev, dtype=dt),
                 "k": B.torch.zeros(batch, H, W, hd, device=dev, dtype=dt),
                 "v": B.torch.zeros(batch, H, W, hd, device=dev, dtype=dt),
-                "pos": 0,
+                # 绝对位置按序列维护：合批解码时各序列可处于不同位置
+                "pos": B.torch.zeros(batch, dtype=B.torch.long, device=dev),
             }
             mem = getattr(blk, "memory", None)
             if mem is not None and mem.n_dyn > 0:
                 M = mem.n_dyn
                 cache["mem_k"] = B.torch.zeros(batch, M, D, device=dev, dtype=dt)
                 cache["mem_v"] = B.torch.zeros(batch, M, D, device=dev, dtype=dt)
-                cache["mem_w"] = 0
-                cache["mem_n"] = 0
+                cache["mem_w"] = B.torch.zeros(batch, dtype=B.torch.long, device=dev)
+                cache["mem_n"] = B.torch.zeros(batch, dtype=B.torch.long, device=dev)
             msm = getattr(blk, "msm", None)
             if msm is not None:
                 cache.update(msm.init_state(batch, dev, dt))
