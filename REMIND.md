@@ -599,6 +599,19 @@ onnxruntime）。本机仍无 CUDA，CUDA 路径测试需 `skipif`。
 - 验证：`test_prefix_cache_second_request_hits`、`_extends_shared_prefix`、
   `_clone_isolation`、`_lru_and_min_tokens`、`_across_generate_batch`、
   `_disabled_for_llama`；全量 **145 passed, 4 skipped**。
+- 实测（CPU，Helix 6 层 / embed=256 / expand=2 / d_state=16 / window=64 /
+  `use_memory=True`，921 token 前缀）：
+  | 场景 | 冷 | 命中 |
+  | --- | --- | --- |
+  | 整段相同 prompt prefill | 10658 ms | 1.4 ms（约 7500x） |
+  | 921 token 前缀 + 15 token 扩展 | 10496 ms | 167 ms（62.8x） |
+  | generate TTFT（同 prompt） | 11291 ms | 1.7 ms |
+  快照 3.34 MB / 条（大小只与模型宽度/层数有关，与前缀长度无关）。CPU 上单 token
+  递推约 11 ms，所以扩展段仍按 token 数线性计费，收益只在「省掉的前缀」上。
+- 服务侧：`serve --prefix-cache N`（默认 16，`0` 关闭），`/healthz` 每个模型的
+  `prefix_cache` 字段直接返回命中/节省 token/条目数；CLI `chat/generate`
+  用 `--prefix-cache N`（默认 0，不改变单请求内存占用）。
+- 下一步：多 worker / 网关按前缀 hash 路由（快照可跨机传，单机先做进程内 LRU）。
 
 ## WSL + AMD 显卡实测（2026-11-21）
 

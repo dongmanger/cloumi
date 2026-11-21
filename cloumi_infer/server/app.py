@@ -50,11 +50,13 @@ class ModelEntry:
 
 def load_entries(specs: list, device: str = "cpu",
                  draft_specs: Optional[dict] = None,
-                 draft_slots: Optional[int] = None) -> dict:
+                 draft_slots: Optional[int] = None,
+                 prefix_cache_size: Optional[int] = None) -> dict:
     """specs: [(name, path)] -> {name: ModelEntry}
 
     draft_specs: {name: draft_path}，为指定模型挂 SilentDash 草稿；
-    draft_slots: 无草稿权重时用随机草稿（仅通路验证）。
+    draft_slots: 无草稿权重时用随机草稿（仅通路验证）；
+    prefix_cache_size: SSM 状态快照前缀缓存条目数（None 默认 16，0 关闭）。
     """
     entries = {}
     draft_specs = draft_specs or {}
@@ -91,7 +93,8 @@ def load_entries(specs: list, device: str = "cpu",
         entries[name] = ModelEntry(
             name=name,
             engine=InferenceEngine(loaded.model, loaded.vocab, device=device,
-                                   vocab_size=loaded.vocab_size, draft=draft),
+                                   vocab_size=loaded.vocab_size, draft=draft,
+                                   prefix_cache_size=prefix_cache_size),
             ckpt=os.path.basename(str(path)),
             params=n_params,
         )
@@ -292,7 +295,10 @@ def create_app(entries: dict, gate: Optional[Gate] = None,
                 "stats": dict(runner.stats) if runner else {},
             },
             "models": [
-                {"id": k, "params": v.params, "ckpt": v.ckpt}
+                {"id": k, "params": v.params, "ckpt": v.ckpt,
+                 "prefix_cache": (v.engine.prefix_cache.stats()
+                                  if getattr(v.engine, "prefix_cache", None)
+                                  else {})}
                 for k, v in entries.items()
             ],
         }

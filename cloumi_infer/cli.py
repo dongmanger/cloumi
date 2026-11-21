@@ -84,6 +84,8 @@ def _add_decode_args(p: argparse.ArgumentParser) -> None:
                    help="SilentDash 草稿权重（EngramDraft 的 .pt）")
     p.add_argument("--draft-slots", type=int, default=None,
                    help="不提供 --draft 时，用该 slot 数构建随机草稿（仅验证通路）")
+    p.add_argument("--prefix-cache", dest="prefix_cache", type=int, default=0,
+                   help="SSM 状态快照前缀缓存条目数（0=关闭，Helix 生效）")
 
 
 def _structured_spec(args):
@@ -263,7 +265,8 @@ def _load(args) -> tuple[LoadedModel, InferenceEngine]:
     model = _maybe_aether(loaded.model, getattr(args, "backend", "torch"))
     draft = _build_draft(args, vocab_size, device)
     eng = InferenceEngine(model, vocab, device=device,
-                          vocab_size=vocab_size, draft=draft)
+                          vocab_size=vocab_size, draft=draft,
+                          prefix_cache_size=getattr(args, "prefix_cache", 0))
     return loaded, eng
 
 
@@ -451,7 +454,8 @@ def _cmd_serve(args) -> int:
             draft_specs[name] = path
     entries = load_entries(specs, _resolve_device(args.device),
                            draft_specs=draft_specs,
-                           draft_slots=getattr(args, "draft_slots", None))
+                           draft_slots=getattr(args, "draft_slots", None),
+                           prefix_cache_size=args.prefix_cache)
 
     rag = None
     kb = (args.knowledge or "").strip()
@@ -468,7 +472,8 @@ def _cmd_serve(args) -> int:
                      batch_mode=args.batch_mode)
     print(f"[serve] http://{args.host}:{args.port}  模型={list(entries)}  "
           f"排队上限={args.max_queue}  batch={args.batch_mode}"
-          f"(max_batch={args.max_batch})", flush=True)
+          f"(max_batch={args.max_batch})  prefix_cache={args.prefix_cache}",
+          flush=True)
     uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
     return 0
 
@@ -591,6 +596,10 @@ def build_parser() -> argparse.ArgumentParser:
                          help="连续批处理每步最多合并的序列数（仅 batched 生效）")
     p_serve.add_argument("--max-seq", type=int, default=2048,
                          help="单序列 KV 容量上限；超出即抢占（不上报空回答）")
+    p_serve.add_argument("--prefix-cache", dest="prefix_cache", type=int,
+                         default=16,
+                         help="SSM 状态快照前缀缓存条目数（0=关闭，仅 Helix 生效；"
+                              "命中统计见 /healthz）")
     p_serve.add_argument("--knowledge", default=None,
                          help="知识库目录（启用 RAG）；不填则关闭")
     p_serve.add_argument("--rag-threshold", type=float, default=0.7)

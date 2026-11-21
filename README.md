@@ -209,10 +209,12 @@ cloumi-infer generate --ckpt models/TinyLlama-1.1B --backend auto --quant int8 \
 ```bash
 cloumi-infer serve --model small=checkpoints/text_model.pt --port 8000
 cloumi-infer serve --model a=runs/a/model.pt --model b=runs/b/model.pt \
-                   --knowledge data/kb --max-queue 8
+                   --knowledge data/kb --max-queue 8 --prefix-cache 32
 ```
 
-- `GET /healthz`、`GET /v1/models`、`GET /`（Web 调试台）
+- `GET /healthz`、`GET /v1/models`、`GET /`（Web 调试台）；`/healthz` 里每个模型的
+  `prefix_cache` 给出命中次数 / 节省 token 数 / 当前条目。
+- `--prefix-cache N`：SSM 状态快照前缀缓存（默认 16，`0` 关闭；仅 Helix 生效）。
 - `POST /v1/chat/completions`：兼容 `messages / model / stream / max_tokens / temperature /
   top_k / repetition_penalty / seed / force_prefix / ban_leading_punct / min_gen`；
   `debug=true` 时附带 `cloumi_debug`（TTFT、总时长、tok/s、逐步 token、检索上下文）。
