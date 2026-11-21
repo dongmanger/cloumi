@@ -1,10 +1,10 @@
 {
-  "version": "1.2.0",
+  "version": "1.3.0",
   "source": "g:\\Cloumi\\Cloumi-Text-Helix\\helix_inference.h",
   "source_note": "部署副本（新版），不是 Nucleus/nucleus/text/helix_inference.h（旧版 30KB）",
   "upstream_sha256": "e8a3eb51408979d02cd41d6c0b21244b83e12c2cc1d557910a55fa77b7c352fd",
   "upstream_bytes": 35559,
-  "local_sha256": "5f751b56527661fa2d26a6be5de65d5d643ed92bdccdd132bdf0ea999f4f553a",
-  "local_bytes": 49752,
-  "local_change": "新增 MLA / Hadamard / MoE+PFC / RWKV-CM / Engram / EarlyRise 推理分支"
+  "local_sha256": "32555be1489ff51a50511fb1fb8eca42a81c832ea6ff62eece9a0da3ff510442",
+  "local_bytes": 57923,
+  "local_change": "新增 MLA / Hadamard / MoE+PFC / RWKV-CM / Engram / EarlyRise / Memory / Neuromod 推理分支"
 }

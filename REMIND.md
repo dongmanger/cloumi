@@ -121,8 +121,9 @@ loaded = load_model(path, vocab_path=None, device="cpu")# -> LoadedModel(model, 
     `<|ans to=3|>` 不带答案文本。`replay` 对前两者容错并记录其余到 `errors`；
     45M 原型答案槽经常为空，属基座能力问题（DESIGN.md 6.5 已记录）。
 14. **附属权重固定 INT8 per-tensor**：MoE 专家 / PFC / RWKV-CM / Engram 表 /
-    早退头不走主干 INT4 per-channel 打包（避免混合精度打包冲突）。MoE 的
-    `w1/w2` 导出时转置为 `[out][in]` 以匹配 C 的 `y = W @ x`。
+    早退头 / Memory 槽不走主干 INT4 per-channel 打包（避免混合精度打包冲突）。
+    MoE 的 `w1/w2` 导出时转置为 `[out][in]` 以匹配 C 的 `y = W @ x`。
+    Neuromod 的 gain/bias 只有 4×D，保留 float。
 15. **MoE / RWKV-CM 之后仍要过 `out_proj`**（只有 Hadamard 的 `out_mix` 替代
     `out_proj`）。PFC 的 `pfc_sum / pfc_n` 是**全层共享**累加器（PyTorch step
     用同一个 cache 键），C 端不能按层分开，否则 logits 与 Python 不一致。
@@ -130,8 +131,19 @@ loaded = load_model(path, vocab_path=None, device="cpu")# -> LoadedModel(model, 
     只把采样来源切到早退层 logits；多个早退层按层序取第一个达标者。
     默认 `early_threshold = -1`（关闭），需调用 `setEarlyThreshold(x)` 开启。
 17. **C 内核未编译验证**：本机无 g++/clang，只做了导出文本断言；改内核后
-    必须同步 `backend_c/MANIFEST.json` 的 sha256/bytes（现在 1.2.0）。
-    另：`HX_MEM_POOL_SIZE` 默认 1MB，开 MoE/Engram 且词表大时需按需调大。
+    必须同步 `backend_c/MANIFEST.json` 的 sha256/bytes（现在 1.3.0）。
+    另：`HX_MEM_POOL_SIZE` 默认 1MB，开 MoE/Engram/Memory 且词表大时需按需调大。
+18. **Memory 的静态槽内存布局必须按 view 重解释**：`static_k/static_v` 是
+    `[n_static, dim]` 参数，PyTorch 用 `view(H, S, hd)` 重解释连续内存，
+    所以 C 端下标是 `(h*S + s)*hd + j`；动态槽才是 `[M, D]` 行主序的
+    `m*D + h*hd + j`。两者混用会让 logits 全错。动态槽写入用
+    `seq_len % mem_stride == 0`，读取只对 `m < mem_n` 的槽做 softmax。
+19. **Neuromod 在推理默认恒等**：`m=None` 时 `mod_scale` 直接返回原值，
+    所以 C 端未调用 `setNeuromod()` 与 PyTorch 完全一致。ACh 维（index 2）
+    会被逐 token 余弦新奇度覆盖；`nd_prev` 与 PyTorch `cache["prev_x"]` 同口径，
+    每层都会覆盖（不是每 token 只写一次）。
+20. **MSM 不做 C 端**：每层状态 `msm_blocks × msm_heads × head_dim² × 4B × 2`
+    默认就是 MB 级，边缘设备放不下；导出时显式 `NotImplementedError` 并给出估算。
 
 ## 6. 阶段计划
 
@@ -148,7 +160,9 @@ loaded = load_model(path, vocab_path=None, device="cpu")# -> LoadedModel(model, 
 - [x] P9 Kernifer 协议层：控制标记词表（注入式 `KerniferVocab`）、轨迹解析
   `parse_trace` / 状态机回放 `replay`、`KerniferRunner`、约束解码 `allowed_ids`
 - [x] P10 C 后端补齐：MLA / MoE(+PFC) / RWKV-CM / Engram / Hadamard / EarlyRise
-  的导出与内核（附属权重固定 INT8 per-tensor；memory/MSM/neuromod 仍显式拒绝）
+  的导出与内核（附属权重固定 INT8 per-tensor）
+- [x] P11 C 后端补齐附属物：Memory（静态+动态槽）/ Neuromod（`setNeuromod`），
+  内核 1.3.0；MSM 因每层 MB 级状态显式拒绝并给出估算
 
 ## 7. 对拍门槛（验收标准）
 
@@ -215,4 +229,9 @@ numpy 初始化失败）+ pytest 8.3.5 + fastapi/uvicorn/httpx。
   输出为 `2*K*D` 的头数推导错误（原按 `K*D` 推导会得到双倍 kv_heads）。
   新增 4 条导出测试（MLA+MoE+PFC+Engram+Early / Hadamard / CM / memory 拒绝），
   测试 47 passed。C 端无编译器，未做二进制对拍。
+- 2026-11-21：P11 C 后端补齐附属物 —— Memory（B1 静态槽 + B2 动态环形槽，
+  `memoryRecall`）与 Neuromod（`neuromodApply` + `setNeuromod`，ACh 维用余弦新奇度）；
+  内核升级 1.3.0。Memory 的静态槽按 PyTorch `view(H,S,hd)` 重解释内存
+  （`(h*S+s)*hd+j`），动态槽用 `m*D+h*hd+j`。MSM 导出显式拒绝并给出每层/总内存估算。
+  导出测试改为 memory/neuromod 正向 + MSM 拒绝，共 48 passed。
 - 下一步：P7 README 与 `0.1.0` 发布。

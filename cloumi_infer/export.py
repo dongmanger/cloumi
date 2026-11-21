@@ -159,7 +159,8 @@ def _is_aux_int8(key: str) -> bool:
     而且它们本身占比较小，INT8 的精度收益更重要。
     """
     return (key == "engram.table" or key.startswith("early_heads.")
-            or ".moe." in key or ".pfc." in key or ".cm_" in key)
+            or ".moe." in key or ".pfc." in key or ".cm_" in key
+            or ".memory." in key)
 
 
 def _quantize_rows(v: np.ndarray) -> tuple:
@@ -190,6 +191,11 @@ def quantize_state_dict(sd: dict, bits: int = 8,
 
         # Hadamard 的对角缩放参数很小，保留 float 以贴合训练数值
         if k.endswith("mix_x.d") or k.endswith("mix_z.d") or k.endswith("out_mix.d"):
+            q[k] = v.astype(np.float32)
+            continue
+
+        # Neuromod 的 gain/bias 是 4×D 极小参数，且推理要求调制可精确复现
+        if ".mod_scale." in k:
             q[k] = v.astype(np.float32)
             continue
 
@@ -281,6 +287,12 @@ def detect_structure(sd: dict) -> dict:
     early = sorted(int(k.split(".")[1]) for k in sd
                    if k.startswith("early_heads.") and k.endswith(".weight"))
 
+    memory = l0 + "memory.q_proj.weight" in sd
+    mem_static = _dim(sd, l0 + "memory.static_k", 0) if memory and \
+        l0 + "memory.static_k" in sd else 0
+    msm = l0 + "msm.q_proj.weight" in sd
+    neuromod = l0 + "mod_scale.gain" in sd
+
     return {
         "q_mode": q_mode, "q_rank": q_rank,
         "kv_mode": kv_mode, "kv_rank": kv_rank,
@@ -289,6 +301,8 @@ def detect_structure(sd: dict) -> dict:
         "pfc": pfc, "rwkv_cm": rwkv,
         "engram": engram, "engram_slots": engram_slots,
         "early_layers": early,
+        "memory": memory, "mem_static": mem_static,
+        "msm": msm, "neuromod": neuromod,
     }
 
 
@@ -358,18 +372,39 @@ def build_meta(sd: dict, cfg: ModelConfig) -> dict:
     if tuple(int(x) for x in cfg.early_exit_layers) != tuple(structure["early_layers"]):
         raise ValueError(f"config.early_exit_layers={list(cfg.early_exit_layers)} 与权重早退头 {structure['early_layers']} 不一致")
     for flag, present, label in (("use_pfc_gate", structure["pfc"], "pfc.proj"),
-                                 ("use_rwkv_cm", structure["rwkv_cm"], "cm_r")):
+                                 ("use_rwkv_cm", structure["rwkv_cm"], "cm_r"),
+                                 ("use_memory", structure["memory"], "memory.q_proj"),
+                                 ("use_neuromod", structure["neuromod"], "mod_scale.gain")):
         if bool(getattr(cfg, flag)) != bool(present):
             raise ValueError(f"config.{flag} 与权重 {label} 不一致")
-    if cfg.use_memory or cfg.use_msm or cfg.use_neuromod:
+    if cfg.use_msm != structure["msm"]:
+        raise ValueError(f"config.use_msm={cfg.use_msm} 与权重（msm.q_proj={'有' if structure['msm'] else '无'}）不一致")
+    if cfg.use_msm:
+        hd_mem = d_inner // int(cfg.msm_heads)
+        per_layer = int(cfg.msm_blocks) * int(cfg.msm_heads) * hd_mem * hd_mem * 4 * 2
         raise NotImplementedError(
-            "memory / MSM / neuromod 的 C 端推理尚未落地；请先关闭这些开关再导出。")
+            f"MSM 的 C 端状态过大：每层约 {per_layer / 1048576:.1f} MB（M+Z），"
+            f"{layers} 层共约 {per_layer * layers / 1048576:.1f} MB，超出边缘内存预算。"
+            "请关闭 use_msm 再导出；Python 后端已完整支持 MSM。")
 
     # MoE 专家权重的隐藏维（以 w1 第 2 维为准）
     moe_hidden = structure["moe_hidden"]
     if structure["moe"] and moe_hidden != int(d_inner * cfg.moe_ffn_mult):
         raise ValueError(f"MoE hidden={moe_hidden} 与 d_inner*moe_ffn_mult="
                          f"{int(d_inner * cfg.moe_ffn_mult)} 不一致")
+
+    # 显式记忆槽：静态槽行数来自权重，动态槽数/头数/stride 只能取 config
+    mem_static = structure["mem_static"]
+    mem_dyn = int(cfg.n_mem_dyn) if structure["memory"] else 0
+    mem_heads = int(cfg.n_mem_heads) if structure["memory"] else 0
+    if structure["memory"]:
+        if mem_static and mem_static != int(cfg.n_mem_static):
+            raise ValueError(f"memory.static_k 行数={mem_static} 与 config.n_mem_static="
+                             f"{cfg.n_mem_static} 不一致")
+        if d_inner % mem_heads:
+            raise ValueError(f"d_inner={d_inner} 不能被 n_mem_heads={mem_heads} 整除")
+        if int(cfg.mem_stride) < 1:
+            raise ValueError(f"mem_stride 必须 >= 1，当前 {cfg.mem_stride}")
 
     return {
         "vocab": vocab, "embed": embed, "layers": layers,
@@ -391,6 +426,9 @@ def build_meta(sd: dict, cfg: ModelConfig) -> dict:
         "use_pfc": structure["pfc"], "use_rwkv_cm": structure["rwkv_cm"],
         "use_engram": structure["engram"], "engram_slots": structure["engram_slots"],
         "engram_gram": 2,
+        "use_memory": structure["memory"], "mem_static": mem_static,
+        "mem_dyn": mem_dyn, "mem_heads": mem_heads, "mem_stride": int(cfg.mem_stride),
+        "use_neuromod": structure["neuromod"], "n_mod": 4,
         "early_layers": structure["early_layers"],
         "signature": cfg.signature(),
         "kernel_version": kernel_info()["version"],
@@ -461,7 +499,16 @@ def generate_header(q: dict, scales: dict, meta: dict, out_path: str,
         lines.append(f"#define HELIX_ENGRAM_SLOTS {meta['engram_slots']}")
         lines.append(f"#define HELIX_ENGRAM_NGRAM {meta['engram_gram']}")
     lines.append(f"#define HELIX_EARLY_EXITS {len(meta['early_layers'])}")
-    lines.append("#define HELIX_AUX_BITS 8  // 附属权重（MoE/PFC/CM/Engram/早退头）固定 INT8 per-tensor")
+    lines.append(f"#define HELIX_USE_MEMORY {1 if meta['use_memory'] else 0}")
+    if meta["use_memory"]:
+        lines.append(f"#define HELIX_MEM_STATIC {meta['mem_static']}")
+        lines.append(f"#define HELIX_MEM_DYN {meta['mem_dyn']}")
+        lines.append(f"#define HELIX_MEM_HEADS {meta['mem_heads']}")
+        lines.append(f"#define HELIX_MEM_STRIDE {meta['mem_stride']}")
+    lines.append(f"#define HELIX_USE_NEUROMOD {1 if meta['use_neuromod'] else 0}")
+    if meta["use_neuromod"]:
+        lines.append(f"#define HELIX_N_MOD {meta['n_mod']}")
+    lines.append("#define HELIX_AUX_BITS 8  // 附属权重（MoE/PFC/CM/Engram/早退头/Memory）固定 INT8 per-tensor")
     lines.append("")
 
     if vocab_path and os.path.exists(vocab_path):
@@ -553,6 +600,26 @@ def generate_header(q: dict, scales: dict, meta: dict, out_path: str,
         lines.append("// EarlyRise 早退头（INT8 per-tensor；按层号命名）")
         for l in meta["early_layers"]:
             emit(f"helix_early_head_l{l}", q[f"early_heads.{l}.weight"], "int8_t")
+        lines.append("")
+
+    if meta["use_memory"]:
+        lines.append("// 显式记忆槽（B1 静态 key/value + B2 动态环形槽，INT8 per-tensor）")
+        for l in range(NWB):
+            p = f"layers.{l}.memory."
+            emit(f"helix_mem_q_l{l}", q[p + "q_proj.weight"], "int8_t")
+            if meta["mem_static"]:
+                emit(f"helix_mem_sk_l{l}", q[p + "static_k"], "int8_t")
+                emit(f"helix_mem_sv_l{l}", q[p + "static_v"], "int8_t")
+            emit(f"helix_mem_dk_l{l}", q[p + "dyn_k.weight"], "int8_t")
+            emit(f"helix_mem_dv_l{l}", q[p + "dyn_v.weight"], "int8_t")
+        lines.append("")
+
+    if meta["use_neuromod"]:
+        lines.append("// Neuromod 逐层调质增益/偏置（float，4×D，量级极小需保精度）")
+        for l in range(NWB):
+            p = f"layers.{l}.mod_scale."
+            emit(f"helix_nd_gain_l{l}", q[p + "gain"], "float")
+            emit(f"helix_nd_bias_l{l}", q[p + "bias"], "float")
         lines.append("")
 
     lines.append("// SSM 标量参数（float，不量化）")
@@ -671,6 +738,27 @@ def generate_header(q: dict, scales: dict, meta: dict, out_path: str,
         lines.append(f"static const float helix_early_head_scale[HELIX_EARLY_EXITS] = {{{vals}}};")
         vals = ", ".join(str(int(l) - 1) for l in meta["early_layers"])
         lines.append(f"static const uint16_t helix_early_layer[HELIX_EARLY_EXITS] = {{{vals}}};")
+        lines.append("")
+
+    if meta["use_memory"]:
+        lines.append("// Memory 按层指针与 scale（INT8 per-tensor）")
+        for mat in ("mem_q", "mem_sk", "mem_sv", "mem_dk", "mem_dv"):
+            if mat in ("mem_sk", "mem_sv") and not meta["mem_static"]:
+                continue
+            rel = {"mem_q": "memory.q_proj.weight", "mem_sk": "memory.static_k",
+                   "mem_sv": "memory.static_v", "mem_dk": "memory.dyn_k.weight",
+                   "mem_dv": "memory.dyn_v.weight"}[mat]
+            vals = ", ".join(f"helix_{mat}_l{l % NWB}" for l in range(L))
+            lines.append(f"static const int8_t* const helix_{mat}_w[HELIX_LAYERS] = {{{vals}}};")
+            vals = ", ".join(_c_float(scales[f"layers.{l % NWB}.{rel}"]) for l in range(L))
+            lines.append(f"static const float helix_{mat}_scale[HELIX_LAYERS] = {{{vals}}};")
+        lines.append("")
+
+    if meta["use_neuromod"]:
+        lines.append("// Neuromod 按层指针（float）")
+        for mat in ("nd_gain", "nd_bias"):
+            vals = ", ".join(f"helix_{mat}_l{l % NWB}" for l in range(L))
+            lines.append(f"static const float* const helix_{mat}[HELIX_LAYERS] = {{{vals}}};")
         lines.append("")
 
     lines.append("// 权重/参数指针数组（按层索引）")

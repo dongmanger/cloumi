@@ -27,7 +27,7 @@ def _ckpt(tmp_path):
 
 def test_kernel_manifest_matches():
     info = verify_kernel()
-    assert info["version"] == "1.2.0"
+    assert info["version"] == "1.3.0"
     assert info["local_sha256"] == info["local_sha256"].lower()
 
 
@@ -38,7 +38,7 @@ def test_export_header_macros(tmp_path):
 
     text = out.read_text(encoding="utf-8")
     assert '#define HELIX_MODEL_SIGNATURE "' in text
-    assert '#define HELIX_KERNEL_VERSION "1.2.0"' in text
+    assert '#define HELIX_KERNEL_VERSION "1.3.0"' in text
     assert "#define HELIX_VOCAB 260" in text
     assert "#define HELIX_D_INNER 32" in text
     assert "helix_tok_emb[260][32]" in text or "helix_tok_emb[" in text
@@ -145,11 +145,39 @@ def test_export_rwkv_cm(tmp_path):
     assert "helix_out_proj_w[HELIX_LAYERS]" in text
 
 
-def test_export_rejects_memory_msm(tmp_path):
-    """memory/MSM/neuromod 尚未落地 C 端，必须显式拒绝而不是静默导出错模型。"""
-    src = _ckpt_full(tmp_path, "mem.pt", use_memory=True)
-    with pytest.raises(NotImplementedError):
-        export_header(str(src), str(tmp_path / "mem.h"))
+def test_export_memory_neuromod(tmp_path):
+    """显式记忆槽 + Neuromod 必须完整导出（C 端已有对应推理分支）。"""
+    src = _ckpt_full(tmp_path, "mem.pt", use_memory=True, n_mem_static=8,
+                     n_mem_dyn=8, mem_stride=2, n_mem_heads=2,
+                     use_neuromod=True)
+    out = tmp_path / "mem.h"
+    info = export_header(str(src), str(out))
+    text = out.read_text(encoding="utf-8")
+    meta = info["meta"]
+
+    assert meta["use_memory"] and meta["mem_static"] == 8
+    assert meta["mem_dyn"] == 8 and meta["mem_heads"] == 2
+    assert meta["mem_stride"] == 2
+    assert meta["use_neuromod"] and meta["n_mod"] == 4
+
+    assert "#define HELIX_USE_MEMORY 1" in text
+    assert "#define HELIX_MEM_STATIC 8" in text
+    assert "#define HELIX_MEM_DYN 8" in text
+    assert "#define HELIX_USE_NEUROMOD 1" in text
+    # 静态槽 + 动态槽的投影权重、按层指针
+    assert "helix_mem_q_l0" in text and "helix_mem_sk_l0" in text
+    assert "helix_mem_dv_l0" in text
+    assert "helix_mem_q_w[HELIX_LAYERS]" in text
+    assert "helix_mem_sk_scale[HELIX_LAYERS]" in text
+    assert "helix_nd_gain_l0" in text and "helix_nd_bias_l0" in text
+    assert "helix_nd_gain[HELIX_LAYERS]" in text
+
+
+def test_export_rejects_msm(tmp_path):
+    """MSM 的 C 端状态为 MB 级/层，必须显式拒绝并说明内存原因。"""
+    src = _ckpt_full(tmp_path, "msm.pt", use_msm=True, msm_blocks=4, msm_heads=2)
+    with pytest.raises(NotImplementedError, match="MSM"):
+        export_header(str(src), str(tmp_path / "msm.h"))
 
 
 def test_deploy_refuses_and_force_overwrites(tmp_path):

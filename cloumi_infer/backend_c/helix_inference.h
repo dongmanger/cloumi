@@ -9,7 +9,7 @@
 // 本副本仅新增本注释段与 HELIX_KERNEL_VERSION 宏，其余与上游保持一致。
 // 修改内核后必须同步更新 backend_c/MANIFEST.json，否则 deploy 会拒绝部署。
 // ============================================================
-#define HELIX_KERNEL_VERSION "1.2.0"
+#define HELIX_KERNEL_VERSION "1.3.0"
 
 // ============================================================
 // Helix 推理内核（C++）—— Nucleus 自研骨干的边缘部署算子
@@ -173,6 +173,33 @@ static inline float helix_half2float(uint16_t h) {
 #ifndef HELIX_EARLY_EXITS
 #define HELIX_EARLY_EXITS 0
 #endif
+#ifndef HELIX_USE_MEMORY
+#define HELIX_USE_MEMORY 0
+#endif
+#ifndef HELIX_MEM_STATIC
+#define HELIX_MEM_STATIC 0
+#endif
+#ifndef HELIX_MEM_DYN
+#define HELIX_MEM_DYN 0
+#endif
+#ifndef HELIX_MEM_HEADS
+#define HELIX_MEM_HEADS 1
+#endif
+#ifndef HELIX_MEM_STRIDE
+#define HELIX_MEM_STRIDE 1
+#endif
+#ifndef HELIX_USE_NEUROMOD
+#define HELIX_USE_NEUROMOD 0
+#endif
+#ifndef HELIX_N_MOD
+#define HELIX_N_MOD 4
+#endif
+// memory 注意力分数缓冲长度 = max(静态槽, 动态槽)
+#if HELIX_MEM_STATIC > HELIX_MEM_DYN
+#define HELIX_MEM_SCORES HELIX_MEM_STATIC
+#else
+#define HELIX_MEM_SCORES HELIX_MEM_DYN
+#endif
 
 // top-k 采样上限（与 transformer_inference.h 的 MAX_TOP_K 对齐）
 #define HELIX_MAX_TOP_K 64
@@ -293,6 +320,22 @@ private:
   bool   exit_ready;       // 本步是否命中早退层
   float  early_threshold;  // <=0 关闭早退判定
   uint16_t exit_layer;     // 命中的层索引（0-based）
+#endif
+#if HELIX_USE_MEMORY
+  float *mem_q;            // [EMBED]      查询向量
+  float *mem_scores;       // [max(STATIC,DYN)] 注意力分数
+  float *mem_acc;          // [EMBED]      记忆输出累加
+  float *mem_y;            // [EMBED]      记忆通路输出（并入门控融合）
+  float *mem_k;            // [DYN*EMBED]  动态槽 key（环形）
+  float *mem_v;            // [DYN*EMBED]  动态槽 value（环形）
+  uint32_t mem_w;          // 环形写指针
+  uint32_t mem_n;          // 已填充槽数（<= DYN）
+#endif
+#if HELIX_USE_NEUROMOD
+  float nd_mod[HELIX_N_MOD];   // 当前调质向量（host 设置；未设置则恒等）
+  bool  nd_set;
+  float *nd_prev;          // [EMBED] 上一步 LN 输出（ACh 新奇度用）
+  bool  nd_has_prev;
 #endif
 
   uint32_t seq_len;    // 当前已处理 token 数（窗口注意力用）
@@ -799,6 +842,129 @@ private:
   }
 #endif
 
+#if HELIX_USE_MEMORY
+  // 显式记忆槽召回（与 MemorySlots.step 一致，第三条通路）
+  //   B1 静态槽：softmax(q·static_k * hd^-0.5)·static_v，全层常驻、无因果掩码
+  //   B2 动态槽：每 STRIDE 步把 dyn_k/dyn_v 写入环形槽，再对已填槽做 softmax 召回
+  // 注意 static_k 在 PyTorch 里按 view(H, S, hd) 重解释连续内存，故下标为
+  // (h*S + s)*hd + j；动态槽是 [M, D] 行主序，下标为 m*D + h*hd + j。
+  void memoryRecall(uint32_t layer, const float *x, float *y) {
+    const uint32_t D = HELIX_D_INNER;
+    const uint32_t H = HELIX_MEM_HEADS;
+    const uint32_t hd = D / H;
+    const float inv = 1.0f / sqrtf((float)hd);
+
+    HX_MATVEC_I8(helix_mem_q_w[layer], x, mem_q, D, D, helix_mem_q_scale[layer]);
+    for (uint32_t i = 0; i < D; i++) mem_acc[i] = 0.0f;
+
+#if HELIX_MEM_STATIC > 0
+    {
+      const uint32_t S = HELIX_MEM_STATIC;
+      const float sks = helix_mem_sk_scale[layer];
+      const float svs = helix_mem_sv_scale[layer];
+      for (uint32_t h = 0; h < H; h++) {
+        const float *qh = &mem_q[h * hd];
+        for (uint32_t s = 0; s < S; s++) {
+          const int8_t *row = &helix_mem_sk_w[layer][(h * S + s) * hd];
+          float sum = 0.0f;
+          for (uint32_t j = 0; j < hd; j++) {
+            sum += (float)(int8_t)pgm_read_byte(&row[j]) * qh[j];
+          }
+          mem_scores[s] = sum * sks * inv;
+        }
+        softmax(mem_scores, S);
+        for (uint32_t s = 0; s < S; s++) {
+          const int8_t *row = &helix_mem_sv_w[layer][(h * S + s) * hd];
+          float p = mem_scores[s];
+          for (uint32_t j = 0; j < hd; j++) {
+            mem_acc[h * hd + j] += p * (float)(int8_t)pgm_read_byte(&row[j]) * svs;
+          }
+        }
+      }
+    }
+#endif
+
+#if HELIX_MEM_DYN > 0
+    {
+      const uint32_t M = HELIX_MEM_DYN;
+      if (seq_len % HELIX_MEM_STRIDE == 0) {
+        HX_MATVEC_I8(helix_mem_dk_w[layer], x, &mem_k[mem_w * D],
+                     D, D, helix_mem_dk_scale[layer]);
+        HX_MATVEC_I8(helix_mem_dv_w[layer], x, &mem_v[mem_w * D],
+                     D, D, helix_mem_dv_scale[layer]);
+        mem_w = (mem_w + 1) % M;
+        if (mem_n < M) mem_n++;
+      }
+      if (mem_n > 0) {
+        for (uint32_t h = 0; h < H; h++) {
+          const float *qh = &mem_q[h * hd];
+          for (uint32_t m = 0; m < M; m++) {
+            if (m >= mem_n) { mem_scores[m] = -1e30f; continue; }
+            const float *row = &mem_k[m * D + h * hd];
+            float sum = 0.0f;
+            for (uint32_t j = 0; j < hd; j++) sum += row[j] * qh[j];
+            mem_scores[m] = sum * inv;
+          }
+          softmax(mem_scores, M);
+          for (uint32_t m = 0; m < mem_n; m++) {
+            float p = mem_scores[m];
+            if (p == 0.0f) continue;
+            const float *row = &mem_v[m * D + h * hd];
+            for (uint32_t j = 0; j < hd; j++) mem_acc[h * hd + j] += p * row[j];
+          }
+        }
+      }
+    }
+#endif
+    memcpy(y, mem_acc, D * sizeof(float));
+  }
+#endif
+
+#if HELIX_USE_NEUROMOD
+  // 逐层调质增益（与 NeuromodScale.step 一致）：
+  //   out = out*(1 + Σ m_k·gain_k) + Σ m_k·bias_k
+  // m 的第 2 维（ACh）用逐 token 余弦新奇度替换；首步/无历史取中性 0.5。
+  // host 未调用 setNeuromod() 时恒等（等价 PyTorch 的 m=None）。
+  // 注意 prev_ln 与 PyTorch cache["prev_x"] 同口径：每层都会覆盖。
+  void neuromodApply(uint32_t layer, float *out) {
+    if (!nd_set) return;
+    const uint32_t E = HELIX_EMBED;
+    const uint32_t N = HELIX_N_MOD;
+    float m[HELIX_N_MOD];
+    for (uint32_t k = 0; k < N; k++) m[k] = nd_mod[k];
+    if (N > 2) {
+      float nov = 0.5f;
+      if (nd_has_prev) {
+        float dot = 0.0f, na = 0.0f, nb = 0.0f;
+        for (uint32_t i = 0; i < E; i++) {
+          dot += ln_out[i] * nd_prev[i];
+          na += ln_out[i] * ln_out[i];
+          nb += nd_prev[i] * nd_prev[i];
+        }
+        if (na > 0.0f && nb > 0.0f) {
+          float cs = dot / (sqrtf(na) * sqrtf(nb));
+          if (cs > 1.0f) cs = 1.0f;
+          if (cs < -1.0f) cs = -1.0f;
+          nov = 0.5f * (1.0f - cs);
+          if (nov < 0.0f) nov = 0.0f;
+          if (nov > 1.0f) nov = 1.0f;
+        }
+      }
+      m[2] = nov;
+    }
+    for (uint32_t i = 0; i < E; i++) {
+      float g = 0.0f, b = 0.0f;
+      for (uint32_t k = 0; k < N; k++) {
+        g += m[k] * helix_nd_gain[layer][k * E + i];
+        b += m[k] * helix_nd_bias[layer][k * E + i];
+      }
+      out[i] = out[i] * (1.0f + g) + b;
+    }
+    memcpy(nd_prev, ln_out, E * sizeof(float));
+    nd_has_prev = true;
+  }
+#endif
+
   // 单层 Helix 块：LN -> in_proj -> (SSM + 窗口注意力) -> 门控融合 -> out_proj -> 残差
   void helixLayer(uint32_t layer) {
     const uint32_t E = HELIX_EMBED;
@@ -818,13 +984,20 @@ private:
     memcpy(z_buf, &xz_proj[D], D * sizeof(float));
 #endif
 
-    // ---- 全局 SSM + 局部窗口注意力 ----
+    // ---- 全局 SSM + 局部窗口注意力 + 显式记忆召回 ----
     ssmStep(layer, x_in, ssm_y);
     windowAttn(layer, x_in, attn_out);
+#if HELIX_USE_MEMORY
+    memoryRecall(layer, x_in, mem_y);
+#endif
 
-    // ---- 门控融合：out = (y_global + y_local) * silu(z) ----
+    // ---- 门控融合：out = (y_global + y_local + y_mem) * silu(z) ----
     for (uint32_t d = 0; d < D; d++) {
+#if HELIX_USE_MEMORY
+      xz_proj[d] = (ssm_y[d] + attn_out[d] + mem_y[d]) * silu(z_buf[d]);
+#else
       xz_proj[d] = (ssm_y[d] + attn_out[d]) * silu(z_buf[d]);
+#endif
     }
 
     // ---- RouteGate（MoD）：g = sigmoid(gate(ln_out))，软门控衰减低信息 token ----
@@ -864,6 +1037,10 @@ private:
     HX_MATVEC(helix_out_proj_w[layer], attn_out, z_buf,
            E, D, helix_out_proj_scale[layer]);
     memcpy(attn_out, z_buf, E * sizeof(float));
+#endif
+
+#if HELIX_USE_NEUROMOD
+    neuromodApply(layer, attn_out);   // 逐层调质（未 setNeuromod 时恒等）
 #endif
 
     // ---- 残差连接 ----
@@ -958,6 +1135,11 @@ public:
     early_threshold = -1.0f;   // 默认关闭早退；宿主可 setEarlyThreshold() 开启
     exit_ready = false;
     exit_layer = 0;
+#endif
+#if HELIX_USE_NEUROMOD
+    nd_set = false;            // 未设置调质向量时恒等（等价 PyTorch m=None）
+    nd_has_prev = false;
+    for (uint32_t k = 0; k < HELIX_N_MOD; k++) nd_mod[k] = 0.0f;
 #endif
   }
 
@@ -1078,6 +1260,18 @@ public:
 #if HELIX_EARLY_EXITS > 0
     exit_logits = (float*)mem.alloc(HELIX_VOCAB * sizeof(float));
 #endif
+#if HELIX_USE_MEMORY
+    mem_q       = (float*)mem.alloc(HELIX_D_INNER * sizeof(float));
+    mem_y       = (float*)mem.alloc(HELIX_D_INNER * sizeof(float));
+    mem_acc     = (float*)mem.alloc(HELIX_D_INNER * sizeof(float));
+    mem_scores  = (float*)mem.alloc(
+        (HELIX_MEM_SCORES > 0 ? HELIX_MEM_SCORES : 1) * sizeof(float));
+    mem_k       = (float*)mem.alloc((HELIX_MEM_DYN > 0 ? HELIX_MEM_DYN : 1) * HELIX_D_INNER * sizeof(float));
+    mem_v       = (float*)mem.alloc((HELIX_MEM_DYN > 0 ? HELIX_MEM_DYN : 1) * HELIX_D_INNER * sizeof(float));
+#endif
+#if HELIX_USE_NEUROMOD
+    nd_prev     = (float*)mem.alloc(HELIX_EMBED * sizeof(float));
+#endif
 
     if (!ssm_state || !k_cache || !v_cache || !a_decay || !x_buf ||
         !ln_out || !x_in || !z_buf || !xz_proj || !ssm_xz || !dt_buf ||
@@ -1103,6 +1297,12 @@ public:
 #endif
 #if HELIX_EARLY_EXITS > 0
     if (!exit_logits) return false;
+#endif
+#if HELIX_USE_MEMORY
+    if (!mem_q || !mem_y || !mem_acc || !mem_scores || !mem_k || !mem_v) return false;
+#endif
+#if HELIX_USE_NEUROMOD
+    if (!nd_prev) return false;
 #endif
 
     // 预计算每层每通道的衰减标量 a[d] = -exp(A_log[group[d]])，group[d] = d·S//D
@@ -1135,6 +1335,16 @@ public:
     exit_ready = false;
     exit_layer = 0;
 #endif
+#if HELIX_USE_MEMORY
+    memset(mem_k, 0, (HELIX_MEM_DYN > 0 ? HELIX_MEM_DYN : 1) * HELIX_D_INNER * sizeof(float));
+    memset(mem_v, 0, (HELIX_MEM_DYN > 0 ? HELIX_MEM_DYN : 1) * HELIX_D_INNER * sizeof(float));
+    mem_w = 0;
+    mem_n = 0;
+#endif
+#if HELIX_USE_NEUROMOD
+    memset(nd_prev, 0, HELIX_EMBED * sizeof(float));
+    nd_has_prev = false;
+#endif
   }
 
   // 早退阈值（<=0 关闭）。PyTorch 的 early_rise 仍跑满全部层，只改变出词 head。
@@ -1143,6 +1353,23 @@ public:
     early_threshold = th;
 #else
     (void)th;
+#endif
+  }
+
+  // 设置 4 维调质向量 [DA, NE, ACh, 5-HT]。ACh 维会被逐 token 余弦新奇度覆盖，
+  // 与 PyTorch NeuromodScale.step 一致；传 nullptr 关闭（恒等）。
+  void setNeuromod(const float *m) {
+#if HELIX_USE_NEUROMOD
+    if (!m) { nd_set = false; return; }
+    for (uint32_t k = 0; k < HELIX_N_MOD; k++) nd_mod[k] = m[k];
+    nd_set = true;
+#else
+    (void)m;
+#endif
+  }
+  void clearNeuromod() {
+#if HELIX_USE_NEUROMOD
+    nd_set = false;
 #endif
   }
 
