@@ -67,6 +67,10 @@ def test_llama_prefill_and_step_match_torch():
     {"use_rope": False},
     {"window": 1},
     {"kv_heads": 4},
+    {"use_hadamard": True},
+    {"use_route_gate": True},
+    {"use_rwkv_cm": True},
+    {"use_hadamard": True, "use_route_gate": True},
 ])
 def test_helix_step_matches_torch(extra):
     from cloumi_infer.aether.model import AetherCausalLM

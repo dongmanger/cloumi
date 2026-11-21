@@ -79,12 +79,6 @@ def _unsupported(model) -> List[str]:
             issues.append(tag + ".moe")
         if getattr(blk, "pfc", None) is not None:
             issues.append(tag + ".pfc_gate")
-        if getattr(blk, "use_hadamard", False):
-            issues.append(tag + ".hadamard")
-        if getattr(blk, "use_route_gate", False):
-            issues.append(tag + ".route_gate")
-        if getattr(blk, "use_rwkv_cm", False):
-            issues.append(tag + ".rwkv_cm")
         if getattr(blk, "mod_scale", None) is not None:
             issues.append(tag + ".neuromod")
         ssm = blk.ssm
@@ -120,6 +114,31 @@ def _rope_split(g, x, cos, sin, dim):
     return g.concat(first, second, axis=-1)
 
 
+def _walsh(g, x, dim: int, batch: int):
+    """无归一化的快速 Walsh-Hadamard 变换（蝶形：reshape + 加减，O(n log n)）。
+
+    与 ``helix._hadamard_transform`` 的 Sylvester 构造严格等价；归一化因子
+    1/dim 在权重侧预先乘进 HadamardMix 的 d（H 是线性的，可提出）。
+    """
+    cur = x
+    k = 1
+    while k < dim:
+        blocks = g.reshape(cur, shape=(batch, dim // (2 * k), 2, k))
+        lo = g.reshape(g.slice(blocks, dim=2, start=0, stop=1),
+                       shape=(batch, dim // (2 * k), k))
+        hi = g.reshape(g.slice(blocks, dim=2, start=1, stop=2),
+                       shape=(batch, dim // (2 * k), k))
+        cur = g.reshape(g.concat(g.add(lo, hi), g.sub(lo, hi), axis=2),
+                        shape=(batch, dim))
+        k *= 2
+    return cur
+
+
+def _hadamard_mix(g, x, d, dim: int, batch: int):
+    """HadamardMix：y = H @ (d ⊙ (H @ x))，d 已按 1/dim 预缩放。"""
+    return _walsh(g, g.mul(_walsh(g, x, dim, batch), d), dim, batch)
+
+
 def build_helix_graph(model, batch: int = 1) -> HelixGraph:
     """为 HelixLM 建一张 S=1 的 step 图。
 
@@ -133,8 +152,9 @@ def build_helix_graph(model, batch: int = 1) -> HelixGraph:
         raise NotImplementedError(
             "AetherFlow 图后端暂不支持这些 Helix 附属结构：%s。"
             "请关闭对应开关后重建模型（例如 use_engram=False、use_moe=False、"
-            "qkv_rank/MLA 可用，memory/msm/hadamard/rwkv_cm/route_gate/neuromod/"
-            "delta/frozen_state/shared_layers 不可用）。" % "、".join(bad)
+            "qkv_rank/MLA/hadamard/route_gate/rwkv_cm 可用，"
+            "memory/msm/neuromod/delta/frozen_state/shared_layers 不可用）。"
+            % "、".join(bad)
         )
 
     blk0 = model.layers[0]
@@ -197,7 +217,13 @@ def build_helix_graph(model, batch: int = 1) -> HelixGraph:
         p = "layers.%d." % i
         ln_w = weight("w." + p + "ln.weight", (E,))
         ln_b = weight("w." + p + "ln.bias", (E,))
-        w_in = weight("w." + p + "in_proj.weight", (E, 2 * D))
+        if bool(blk0.use_hadamard):
+            d_mix_x = weight("w." + p + "mix_x.d", (D,))
+            d_mix_z = weight("w." + p + "mix_z.d", (D,))
+            w_in = None
+        else:
+            w_in = weight("w." + p + "in_proj.weight", (E, 2 * D))
+            d_mix_x = d_mix_z = None
         w_x = weight("w." + p + "ssm.x_proj.weight", (D, 2 * N + D))
         w_dt = weight("w." + p + "ssm.dt_proj.weight", (D, D))
         b_dt = weight("w." + p + "ssm.dt_proj.bias", (D,))
@@ -206,9 +232,13 @@ def build_helix_graph(model, batch: int = 1) -> HelixGraph:
 
         h_in = x
         xn = g.layernorm(x, ln_w, ln_b, axes=(-1,), eps=eps)
-        xz = g.matmul(xn, w_in)                        # [B, 2D]
-        x_in = g.slice(xz, dim=-1, start=0, stop=D)
-        z = g.slice(xz, dim=-1, start=D, stop=2 * D)
+        if bool(blk0.use_hadamard):
+            x_in = _hadamard_mix(g, xn, d_mix_x, D, batch)
+            z = _hadamard_mix(g, xn, d_mix_z, D, batch)
+        else:
+            xz = g.matmul(xn, w_in)                    # [B, 2D]
+            x_in = g.slice(xz, dim=-1, start=0, stop=D)
+            z = g.slice(xz, dim=-1, start=D, stop=2 * D)
 
         # ---- 全局通路：多尺度选择性 SSM 递推一步 ----
         sxz = g.matmul(x_in, w_x)                      # [B, 2N+D]
@@ -286,9 +316,24 @@ def build_helix_graph(model, batch: int = 1) -> HelixGraph:
         y_local = g.reshape(ctx, shape=(batch, D))
 
         # ---- 门控融合 + 通道混合 + 残差 ----
-        w_out = weight("w." + p + "out_proj.weight", (D, E))
         fused = g.mul(g.add(y_global, y_local), g.silu(z))
-        x = g.add(h_in, g.matmul(fused, w_out))
+        if bool(blk0.use_route_gate):
+            w_rg = weight("w." + p + "route_gate.gate.weight", (E, 1))
+            fused = g.mul(fused, g.sigmoid(g.matmul(xn, w_rg)))
+        if bool(blk0.use_rwkv_cm):
+            w_cr = weight("w." + p + "cm_r.weight", (D, D))
+            w_ck = weight("w." + p + "cm_k.weight", (D, D))
+            w_cv = weight("w." + p + "cm_v.weight", (D, D))
+            r = g.sigmoid(g.matmul(fused, w_cr))
+            kk = g.clamp(g.matmul(fused, w_ck), min=0.0)     # relu(k)
+            vv = g.matmul(fused, w_cv)
+            fused = g.mul(r, g.mul(vv, g.mul(kk, kk)))
+        if bool(blk0.use_hadamard):
+            d_mix_o = weight("w." + p + "out_mix.d", (D,))
+            x = g.add(h_in, _hadamard_mix(g, fused, d_mix_o, D, batch))
+        else:
+            w_out = weight("w." + p + "out_proj.weight", (D, E))
+            x = g.add(h_in, g.matmul(fused, w_out))
 
         outs.append(("h%d_out" % i, h_new))
         outs.append(("k%d_out" % i, k_all))
@@ -332,6 +377,14 @@ def flat_helix_weights(model) -> Dict[str, np.ndarray]:
 
     out = flat_weights(model)
     D = int(model.layers[0].d_inner)
+    # HadamardMix 在 torch 里每次变换都除 sqrt(D)（两次共 1/D）；图里不除，
+    # 而是把 1/D 预先乘进可学习对角 d（H 线性，可提出），省掉标量除法算子。
+    if getattr(model.layers[0], "use_hadamard", False):
+        for i in range(int(model.num_layers)):
+            for name in ("mix_x", "mix_z", "out_mix"):
+                key = "w.layers.%d.%s.d" % (i, name)
+                if key in out:
+                    out[key] = np.ascontiguousarray(out[key] / float(D))
     for i in range(int(model.num_layers)):
         blk = model.layers[0] if getattr(model, "shared_layers", False) else model.layers[i]
         ssm = blk.ssm
