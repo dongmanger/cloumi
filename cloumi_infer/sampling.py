@@ -6,10 +6,13 @@ serve_openai.generate_stream）。所有解码路径都必须经过这里。
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 from typing import Iterable, Optional, Sequence
 
 import torch
+
+from .structured import build_constraint
 
 # 特殊 token（与 ChineseVocab / ByteVocab / BPEVocab 对齐）
 PAD, UNK, SOS, EOS = 0, 1, 2, 3
@@ -51,6 +54,15 @@ class SamplingConfig:
     # ---- 约束解码（Kernifer 协议层用） ----
     # None = 不约束；给定序列时只允许这些 id 被采样（与基础屏蔽取交集）
     allowed_ids: Optional[Sequence[int]] = None
+    # ---- 结构化输出（regex / EBNF / JSON Schema） ----
+    # 字符串按 regex 解释；dict 形如 {"type": "regex"|"json_schema"|"json_object"
+    # |"grammar", ...}，详见 structured.build_constraint
+    structured: Optional[object] = None
+    # ---- 确定性采样（batch-invariant） ----
+    # seq_seed 固定则每步用 (seq_seed, 步数) 派生随机数，与批内其它序列、
+    # 历史重采次数无关；deterministic=True 时启用该派生（否则沿用传入 generator）
+    seq_seed: Optional[int] = None
+    deterministic: bool = False
 
     def normalized(self) -> "SamplingConfig":
         return SamplingConfig(
@@ -68,17 +80,55 @@ class SamplingConfig:
             early_threshold=float(self.early_threshold),
             allowed_ids=(None if self.allowed_ids is None
                          else tuple(int(t) for t in self.allowed_ids)),
+            structured=(dict(self.structured) if isinstance(self.structured, dict)
+                        else self.structured),
+            seq_seed=None if self.seq_seed is None else int(self.seq_seed),
+            deterministic=bool(self.deterministic),
         )
 
 
 class Sampler:
     """有状态的采样器：持有配置与词表标点集，按步选择 token。"""
 
-    def __init__(self, cfg: SamplingConfig, vocab, vocab_size: int):
+    def __init__(self, cfg: SamplingConfig, vocab, vocab_size: int,
+                 device=None):
         self.cfg = cfg.normalized()
+        self.vocab = vocab
         self.vocab_size = int(vocab_size)
         self.punct = punct_ids(vocab) if self.cfg.ban_leading_punct else set()
         self.blocked = set(self.punct)
+        # 结构化约束是「每序列一份状态」，因此必须由每序列独立的 Sampler 持有
+        self.constraint = build_constraint(self.cfg.structured, vocab,
+                                           self.vocab_size, device=device)
+        if self.constraint is not None and self.cfg.decode_mode != "standard":
+            warnings.warn("结构化约束与投机/早退解码互斥，已降级为 standard 解码",
+                          RuntimeWarning, stacklevel=2)
+            self.cfg.decode_mode = "standard"
+        self._gen = None
+        self._warned_empty = False
+
+    def reset(self) -> None:
+        """回到初始状态（复用同一个 Sampler 处理下一轮生成时调用）。"""
+        if self.constraint is not None:
+            self.constraint.reset()
+        self._gen = None
+        self._warned_empty = False
+
+    def _step_generator(self, step: int, probs: torch.Tensor):
+        """确定性采样：按 (种子, 步数) 派生随机源，与批内其它序列无关。"""
+        base = self.cfg.seq_seed if self.cfg.seq_seed is not None else self.cfg.seed
+        if base is None:
+            return None
+        if not self.cfg.deterministic:
+            if self._gen is None:
+                self._gen = torch.Generator(device=probs.device)
+                self._gen.manual_seed(int(base))
+            return self._gen
+        g = torch.Generator(device=probs.device)
+        seed = (int(base) * 6364136223846793005
+                + int(step) * 1442695040888963407) % (2 ** 63 - 1)
+        g.manual_seed(seed)
+        return g
 
     # ------------------------------------------------------------ 核心
 
@@ -99,7 +149,8 @@ class Sampler:
         l[SOS] = -float("inf")
         if cfg.min_gen and len(gen) < cfg.min_gen:
             l[EOS] = -float("inf")
-        if len(gen) == 0 and self.punct:
+        # 结构化约束下首 token 常是 '{'、'"' 等标点/符号，标点屏蔽必须让路
+        if len(gen) == 0 and self.punct and self.constraint is None:
             l[list(self.punct)] = -float("inf")
 
         # 2) 重复惩罚：正负两侧分别处理，避免「负数乘系数反而升概率」
@@ -120,6 +171,17 @@ class Sampler:
                 keep[cand] = True
                 l = l.masked_fill(~keep, -float("inf"))
                 allow = cand
+
+        # 2.6) 结构化约束：只留自动机允许的 token；EOS 仅在 accepting 时放行。
+        # 候选为空说明模型已走到「无法继续且不能结束」的位置，此时强制 EOS
+        # 保证请求能终止（服务可用性优先），并只告警一次避免刷屏。
+        if self.constraint is not None and not self.constraint.mask_logits(l):
+            l.fill_(-float("inf"))
+            l[EOS] = 0.0
+            if not self._warned_empty:
+                warnings.warn("结构化约束无合法续写 token，已强制 EOS",
+                              RuntimeWarning, stacklevel=2)
+                self._warned_empty = True
 
         # 3) 贪心：one-hot（后续 top-k/min-p 对 one-hot 无影响）
         if cfg.temperature <= 0:
@@ -156,7 +218,11 @@ class Sampler:
 
     def logits_to_token(self, logits: torch.Tensor, gen: Sequence[int]) -> int:
         """logits [V] -> 下一个 token id。gen 为已生成的 token（含 force_prefix）。"""
-        return self._draw(self.distribution(logits, gen))
+        probs = self.distribution(logits, gen)
+        tok = self._draw(probs, self._step_generator(len(gen), probs))
+        if self.constraint is not None:
+            self.constraint.accept(tok)
+        return tok
 
     def safe_token(self, logits: torch.Tensor, gen: Sequence[int],
                    generator=None) -> int:
@@ -165,16 +231,22 @@ class Sampler:
         单条解码与连续批处理共用这一份防御，避免两条路径规则漂移。
         EOS 是合法终止符，必须直接放行。
         """
-        tok = self._draw(self.distribution(logits, gen), generator)
+        probs = self.distribution(logits, gen)
+        if generator is None:
+            generator = self._step_generator(len(gen), probs)
+        tok = self._draw(probs, generator)
         retry = 0
         while tok != EOS and (tok < 4 or tok >= self.vocab_size):
             if 0 <= tok < logits.numel():
                 logits[tok] = -float("inf")
-            tok = self._draw(self.distribution(logits, gen), generator)
+            probs = self.distribution(logits, gen)
+            tok = self._draw(probs, generator)
             retry += 1
             if retry >= 8:
                 tok = EOS
                 break
+        if self.constraint is not None:
+            self.constraint.accept(tok)
         return tok
 
     # ---------------------------------------------------- 批处理（[B,V]）
@@ -189,16 +261,26 @@ class Sampler:
             raise ValueError(f"distribution_batch 需要 logits 形状 [B,V]，收到 {tuple(logits.shape)}")
         if len(gens) != logits.shape[0]:
             raise ValueError(f"gens 长度 {len(gens)} 与 batch {logits.shape[0]} 不一致")
+        if self.constraint is not None:
+            raise RuntimeError(
+                "结构化约束要求每序列独立 Sampler，不能共用 distribution_batch")
         rows = [self.distribution(logits[i], gens[i]) for i in range(logits.shape[0])]
         return torch.stack(rows, dim=0)
 
     def logits_to_tokens(self, logits: torch.Tensor,
                          gens: Sequence[Sequence[int]]) -> torch.Tensor:
-        """logits [B,V] -> 每行一个 token id（LongTensor [B]）。"""
-        probs = self.distribution_batch(logits, gens)
-        if self.cfg.temperature <= 0:
-            return probs.argmax(dim=-1)
-        return torch.multinomial(probs, 1).squeeze(1)
+        """logits [B,V] -> 每行一个 token id（LongTensor [B]）。
+
+        逐行走单序列路径：每行的随机源只由自己的 (seq_seed, 步数) 决定，
+        因此结果与批内其它请求、批大小、拼批顺序完全无关（batch-invariant）。
+        """
+        if logits.dim() != 2:
+            raise ValueError(f"logits_to_tokens 需要 logits 形状 [B,V]，收到 {tuple(logits.shape)}")
+        if len(gens) != logits.shape[0]:
+            raise ValueError(f"gens 长度 {len(gens)} 与 batch {logits.shape[0]} 不一致")
+        toks = [self.logits_to_token(logits[i], gens[i])
+                for i in range(logits.shape[0])]
+        return torch.tensor(toks, dtype=torch.long, device=logits.device)
 
     def is_special(self, tok: int) -> bool:
         return tok < 4 or tok >= self.vocab_size
