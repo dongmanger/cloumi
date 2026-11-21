@@ -231,7 +231,21 @@ class LlamaAttention(nn.Module):
 
         if cache is not None:
             prev_k, prev_v = cache.get("k"), cache.get("v")
-            if cache.get("paged"):
+            if cache.get("cap") is not None:
+                # 静态 KV：预分配 [B, hkv, cap, hd]，本步原地写入 pos 位置。
+                # 位置用 0 维张量 pos_t 而不是 Python int，形状与常量都不随
+                # 步数变化，torch.compile 才能只编译一次并交给 CUDA Graph 重放。
+                if cache.get("mask") is not None:
+                    raise NotImplementedError(
+                        "静态 KV 缓存（kv_capacity）暂不支持批内 padding mask")
+                start = cache["pos_t"].to(device=x.device, dtype=torch.long)
+                idx = (start.view(1) if S == 1
+                       else start + torch.arange(S, device=x.device))
+                cache["k"].index_copy_(2, idx, k)
+                cache["v"].index_copy_(2, idx, v)
+                k, v = cache["k"], cache["v"]
+                pos_q = idx
+            elif cache.get("paged"):
                 # 分页池模式：历史 KV 由 PagedCacheList 每步 gather。先留出本次
                 # 新增部分（供 flush 落池），再把历史拼进来参与本次注意力。
                 new_k, new_v = k, v
@@ -260,7 +274,15 @@ class LlamaAttention(nn.Module):
         window = self.sliding_window
         need_win = window is not None and kv_len > S and kv_len > window
         attn_mask = None
-        if kv_mask is not None or S > 1 or need_win:
+        if cache is not None and cache.get("cap") is not None:
+            # 静态路径：mask 形状固定为 [1, 1, S, cap]，未写入区域被屏蔽。
+            kj = torch.arange(kv_len, device=x.device)
+            mask2d = kj.unsqueeze(0) <= pos_q.unsqueeze(1)
+            if window is not None:
+                lower = pos_q - int(window) + 1
+                mask2d = mask2d & (kj.unsqueeze(0) >= lower.unsqueeze(1))
+            attn_mask = mask2d.view(1, 1, S, kv_len)
+        elif kv_mask is not None or S > 1 or need_win:
             qi = torch.arange(S, device=x.device)
             kj = torch.arange(kv_len, device=x.device)
             pos_q = (kv_len - S) + qi
@@ -362,28 +384,41 @@ class LlamaLM(nn.Module):
         if ids.dim() != 2:
             raise ValueError(f"LlamaLM 需要 ids 形状 [B,S]，收到 {tuple(ids.shape)}")
         B, S = ids.shape
-        # 单序列：位置由 cache 长度推出；批处理：cache["pos"] 给出每序列的
-        # 下一位置（[B] 或 [B,S]），由调度器在拼 batch 时写入。
-        pos = None if not caches else caches[0].get("pos")
-        if pos is not None:
-            pos = pos.to(device=ids.device, dtype=torch.long)
-            if pos.dim() == 1:
-                # 必须保留 batch 维：否则 [B] 会被 RoPE 当成 [L]，
-                # S==1 时把 query 广播成 [B,H,B,hd]（批处理严重错误）
-                pos = pos.view(-1, 1)
-                if S > 1:
-                    pos = pos + torch.arange(S, device=ids.device)
-            positions = pos
+        static = bool(caches) and caches[0].get("cap") is not None
+        if static:
+            # 静态 KV：位置与写入下标都用张量表达，图内形状恒为 [S]。
+            # 容量校验放在引擎侧（Python 计数），图内不能有依赖张量值的分支，
+            # 否则 CUDA Graph 重放时该分支会被固化在捕获时的结果上。
+            positions = caches[0]["pos_t"].to(device=ids.device) + torch.arange(
+                S, device=ids.device)
         else:
-            pos0 = 0 if not caches else int(caches[0].get("len", 0))
-            positions = torch.arange(pos0, pos0 + S, device=ids.device)
+            # 单序列：位置由 cache 长度推出；批处理：cache["pos"] 给出每序列的
+            # 下一位置（[B] 或 [B,S]），由调度器在拼 batch 时写入。
+            pos = None if not caches else caches[0].get("pos")
+            if pos is not None:
+                pos = pos.to(device=ids.device, dtype=torch.long)
+                if pos.dim() == 1:
+                    # 必须保留 batch 维：否则 [B] 会被 RoPE 当成 [L]，
+                    # S==1 时把 query 广播成 [B,H,B,hd]（批处理严重错误）
+                    pos = pos.view(-1, 1)
+                    if S > 1:
+                        pos = pos + torch.arange(S, device=ids.device)
+                positions = pos
+            else:
+                pos0 = 0 if not caches else int(caches[0].get("len", 0))
+                positions = torch.arange(pos0, pos0 + S, device=ids.device)
         cos, sin = self.rotary(positions)
 
         h = self.tok_emb(ids)
         for l, blk in enumerate(self.layers):
             cache = None if caches is None else caches[l]
             h = blk(h, cos, sin, cache)
-        return self.out_head(self.ln_final(h))
+        logits = self.out_head(self.ln_final(h))
+        if static:
+            # 各层 cache 共享同一个 pos_t 张量对象，原地推进一次即可。
+            # 该 op 在被编译/捕获的函数内部，重放时自动递增。
+            caches[0]["pos_t"].add_(S)
+        return logits
 
     def forward(self, ids: torch.Tensor) -> torch.Tensor:
         return self._run(ids, None)
@@ -400,15 +435,66 @@ class LlamaLM(nn.Module):
 
     # ------------------------------------------------------------ 缓存
 
-    def create_cache(self, batch: int = 1, device=None, dtype=None) -> list:
+    def enable_static_cache(self, batch: int = 1, device=None, dtype=None,
+                            capacity: int = 0) -> list:
+        """挂载（或复用）模型内的静态 KV 缓存，供 ``step_static`` 使用。
+
+        缓存挂在模块属性上而不是作为函数入参，是为了让 torch.compile /
+        CUDA Graph 能真正捕获：作为图输入的张量一旦被原地写入，inductor 会
+        判定 "mutated inputs" 并跳过 cudagraph；模块内部状态则可以安全复用。
+        形状一致时复用同一份缓存（位置归零，旧数据被因果 mask 屏蔽）。
+        """
+        if not capacity:
+            raise ValueError("enable_static_cache 需要正的 capacity")
+        cap = int(capacity)
+        dev = device if device is not None else next(self.parameters()).device
+        dt = dtype if dtype is not None else next(self.parameters()).dtype
+        cur = getattr(self, "_static_caches", None)
+        if (cur is not None and int(cur[0]["cap"]) == cap
+                and cur[0]["k"].shape[0] == int(batch)
+                and cur[0]["k"].device.type == torch.device(dev).type
+                and cur[0]["k"].dtype == dt):
+            cur[0]["pos_t"].zero_()
+            return cur
+        self._static_caches = self.create_cache(
+            batch=batch, device=dev, dtype=dt, capacity=cap)
+        return self._static_caches
+
+    def step_static(self, token) -> torch.Tensor:
+        """用模型内静态 KV 缓存推进一个 token（单序列，供图捕获使用）。"""
+        caches = getattr(self, "_static_caches", None)
+        if caches is None:
+            raise RuntimeError("静态 KV 未挂载，先调用 enable_static_cache()")
+        return self.step(token, caches)
+
+    def create_cache(self, batch: int = 1, device=None, dtype=None,
+                     capacity: Optional[int] = None) -> list:
+        """建立 KV 缓存。
+
+        capacity=None 为默认的动态缓存（每步 ``torch.cat`` 拼接，长度随步数增长）；
+        给定 capacity 时预分配 ``[batch, hkv, capacity, hd]`` 并原地写入，形状
+        与步数无关，供 torch.compile / CUDA Graph 一次性捕获。
+        """
         dev = device if device is not None else next(self.parameters()).device
         dt = dtype if dtype is not None else next(self.parameters()).dtype
         hd = self.head_dim
         hkv = self.num_kv_heads
+        if capacity is None:
+            return [
+                {"k": torch.zeros(batch, hkv, 0, hd, device=dev, dtype=dt),
+                 "v": torch.zeros(batch, hkv, 0, hd, device=dev, dtype=dt),
+                 "len": 0}
+                for _ in range(self.num_layers)
+            ]
+        cap = int(capacity)
+        if cap <= 0:
+            raise ValueError(f"capacity 必须为正整数，收到 {capacity}")
+        # 所有层共享同一个位置张量：一次 add_ 推进全部层的写入下标
+        pos_t = torch.zeros((), dtype=torch.long, device=dev)
         return [
-            {"k": torch.zeros(batch, hkv, 0, hd, device=dev, dtype=dt),
-             "v": torch.zeros(batch, hkv, 0, hd, device=dev, dtype=dt),
-             "len": 0}
+            {"k": torch.zeros(batch, hkv, cap, hd, device=dev, dtype=dt),
+             "v": torch.zeros(batch, hkv, cap, hd, device=dev, dtype=dt),
+             "pos_t": pos_t, "cap": cap, "len": 0}
             for _ in range(self.num_layers)
         ]
 

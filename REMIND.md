@@ -619,3 +619,29 @@ HIP_PATH=/opt/rocm LD_LIBRARY_PATH=/opt/rocm/lib:$LD_LIBRARY_PATH python3 ...
      降精度只影响 matmul 的计算时间，不影响 28 层 × 约 7 个小 kernel 的排队开销。
      因此**不做全局设置**，也不写进 `InferenceEngine`。
 
+3. 静态 KV + 手工 CUDA Graph（`CLOUMI_STATIC_KV` / `CLOUMI_GRAPH`，已落地）
+   - 为什么 `torch.compile(reduce-overhead)` 不行：即使 KV 改成预分配定长，
+     `pos_t.add_()` 与 `index_copy_` 仍然是「对图输入的原地写入」，inductor 报
+     `skipping cudagraphs due to mutated inputs (57 instances)` 并静默退化成普通
+     compiled 函数。把缓存挂到模型属性上也无效——dynamo 会把 dict 里的张量
+     lift 成 graph input。
+   - 采用手动 `torch.cuda.CUDAGraph()` 捕获 `model.step_static`：图输入只剩
+     1 个 token 张量，KV 与 pos 都是被捕获的模块内部状态，每步
+     `tok.fill_ → replay`。
+   - 三个实现要点（缺一不可）：
+     a. KV 预分配 `[1, hkv, cap, hd]`，用 `index_copy_(2, idx, k)` 原地写；
+     b. 位置不能是 Python int（会被固化进图），必须用 0 维张量 `pos_t`，
+        且各层共享同一对象，只在 `_run` 末尾 `add_(S)` 一次；
+     c. 容量校验必须留在引擎侧（图内不能有依赖张量值的分支）。
+   - 捕获细节：先 side stream 预热 3 次，保存 `pos`，捕获后再 `pos.fill_(saved)`；
+     捕获本身会真的执行一次 step，不回退位置会白跳一个 token。
+   - 端到端（Qwen3-0.6B，cap=64，32 token，含采样）：
+     fp32 动态 KV 22.8 → fp32 静态+图 30.1 → fp16 静态+图 45.5 tok/s，
+     输出逐 token 一致。纯 replay 还要再快约 20%。
+   - 容量扫描（replay-only）：cap 64/128/256 逐步变慢（attention 计算量随 cap 线性
+     增长），建议按 `prompt + max_tokens` 取整到 64 的倍数；fp16 收益来自权重读带宽
+     减半，是单条 decode 最大的杠杆。
+   - 局限：仅单序列、仅 Llama 架构；图与静态 cache 绑定，多请求靠复用同一份
+     cache（`enable_static_cache` 形状相同就复用并归零位置）——服务端已有全局锁，
+     并发安全由那把锁保证。
+

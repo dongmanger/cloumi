@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Iterator, Optional
@@ -36,13 +37,32 @@ class GenerationResult:
 class Session:
     """一次对话的状态：每层 SSM 状态 + 窗口 KV（由模型 create_cache 建立）。"""
 
-    def __init__(self, model, device, batch: int = 1, step_fn=None):
+    def __init__(self, model, device, batch: int = 1, step_fn=None,
+                 capacity: Optional[int] = None, static_step_fn=None,
+                 graph=None):
         self.model = model
         self.device = device
         self.batch = int(batch)
         # 可选：编译后的单 token step（torch.compile）；None 时直接用 model.step
         self.step_fn = step_fn
-        self.caches = model.create_cache(batch=self.batch, device=device)
+        self.static_step_fn = static_step_fn
+        self.graph = graph
+        self.static = False
+        if capacity:
+            enable = getattr(model, "enable_static_cache", None)
+            if enable is None:
+                raise ValueError(
+                    f"{type(model).__name__} 不支持静态 KV 缓存"
+                    f"（没有 enable_static_cache / capacity 接口）")
+            # 静态缓存挂在模型上：图捕获时 KV 是模块内部状态，不会触发
+            # inductor 的 "mutated inputs" 检查
+            self.caches = enable(batch=self.batch, device=device,
+                                 capacity=int(capacity))
+            self.static = True
+            self.capacity = int(capacity)
+        else:
+            self.caches = model.create_cache(batch=self.batch, device=device)
+            self.capacity = None
         self.pos = 0
 
     def step(self, token) -> torch.Tensor:
@@ -53,7 +73,18 @@ class Session:
             tok = torch.tensor([token], dtype=torch.long, device=self.device)
         if tok.dim() == 0:
             tok = tok.unsqueeze(0)
+        if self.capacity is not None and self.pos + tok.shape[0] > self.capacity:
+            raise ValueError(
+                f"静态 KV 容量不足：已用 {self.pos} + 本次 {tok.shape[0]} "
+                f"> capacity={self.capacity}")
         self.pos += tok.shape[0]
+        if self.graph is not None:
+            # 整步已被录进 CUDA Graph：写完 token 直接重放，KV/位置的自增
+            # 都在图内完成
+            return self.graph.replay(tok)
+        if self.static:
+            fn = self.static_step_fn or self.model.step_static
+            return fn(tok)
         if self.step_fn is not None:
             return self.step_fn(tok, self.caches)
         return self.model.step(tok, self.caches)
@@ -63,7 +94,9 @@ class InferenceEngine:
     """持有模型与词表，按请求创建 Session 完成生成。"""
 
     def __init__(self, model, vocab, device: str = "cpu",
-                 vocab_size: Optional[int] = None, draft=None):
+                 vocab_size: Optional[int] = None, draft=None,
+                 kv_capacity: Optional[int] = None,
+                 use_graph: Optional[bool] = None):
         self.model = model
         if vocab is None:
             # 缺词表时退化到字节词表，保证框架可独立跑通（质量会差，仅兜底）
@@ -85,6 +118,22 @@ class InferenceEngine:
         self.model.eval()
         # 可选 torch.compile（CLOUMI_COMPILE=1 才生效，默认原样返回）
         self._step_fn = maybe_compile(model.step)
+        # 静态 KV 走模型内缓存，step_static 才是可被图捕获的入口
+        _static = getattr(model, "step_static", None)
+        self._step_static_fn = maybe_compile(_static) if _static else None
+        # 静态 KV 容量（0=动态缓存）。CLOUMI_STATIC_KV=<cap> 可免改代码开启，
+        # 只有「prompt + max_tokens ≤ cap」的请求才用；超出时回退动态缓存。
+        if kv_capacity is None:
+            raw = os.environ.get("CLOUMI_STATIC_KV", "").strip()
+            kv_capacity = int(raw) if raw.isdigit() else 0
+        self.kv_capacity = int(kv_capacity or 0)
+        self._kv_fallback_warned = False
+        # 可选：把单 token decode 录成 CUDA Graph（需同时启用静态 KV）
+        if use_graph is None:
+            from .graph_capture import graph_enabled
+
+            use_graph = graph_enabled()
+        self.use_graph = bool(use_graph)
         # 最近一次 generate_batch 的调度统计（批大小 / 抢占 / 串行回退）
         self.last_batch_stats: dict = {}
 
@@ -96,10 +145,41 @@ class InferenceEngine:
     def decode(self, ids) -> str:
         return self.vocab.decode(list(ids))
 
-    def new_session(self, batch: int = 1) -> Session:
+    def new_session(self, batch: int = 1,
+                    capacity: Optional[int] = None) -> Session:
         # getattr 兜底：外部若绕过 __init__（如测试里的轻量替身）也能正常建会话
+        graph = None
+        if capacity and getattr(self, "use_graph", False):
+            from .graph_capture import get_step_graph
+
+            try:
+                graph = get_step_graph(self.model, device=self.device,
+                                       batch=batch, capacity=capacity)
+            except Exception as exc:  # noqa: BLE001
+                import warnings
+
+                warnings.warn(f"CUDA Graph 捕获失败，回退 eager：{exc}")
+                graph = None
         return Session(self.model, self.device, batch=batch,
-                       step_fn=getattr(self, "_step_fn", None))
+                       step_fn=getattr(self, "_step_fn", None),
+                       capacity=capacity,
+                       static_step_fn=getattr(self, "_step_static_fn", None),
+                       graph=graph)
+
+    def _static_capacity(self, prompt_len: int, max_tokens: int) -> Optional[int]:
+        """按请求预算决定是否使用静态 KV；容量不够时回退动态缓存。"""
+        if not self.kv_capacity:
+            return None
+        if prompt_len + max_tokens <= self.kv_capacity:
+            return self.kv_capacity
+        if not self._kv_fallback_warned:
+            import warnings
+
+            warnings.warn(
+                f"prompt {prompt_len} + max_tokens {max_tokens} 超过静态 KV 容量 "
+                f"{self.kv_capacity}，本次回退动态缓存（增大 CLOUMI_STATIC_KV 可避免）")
+            self._kv_fallback_warned = True
+        return None
 
     def prefill(self, session: Session, ids: list[int]) -> torch.Tensor:
         """喂入 [SOS] + ids，返回最后一个位置的 logits [V]。
@@ -143,7 +223,8 @@ class InferenceEngine:
         同一份），因此这里直接喂模型，不能再走 self.prefill（它会再加一个
         SOS，导致 standard 路径的输入与其它解码路径不一致）。
         """
-        session = self.new_session()
+        session = self.new_session(
+            capacity=self._static_capacity(len(prompt_ids), cfg.max_tokens))
         ids_t = torch.tensor([list(prompt_ids)], dtype=torch.long,
                              device=self.device)
         logits = prefill_logits(self.model, ids_t, session.caches)[0]

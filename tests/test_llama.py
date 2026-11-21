@@ -122,6 +122,76 @@ def test_engine_drives_llama_lm():
     assert torch.equal(batched, single)
 
 
+def test_static_kv_cache_matches_dynamic():
+    """静态 KV（预分配 + 原地写入）与动态 cat 缓存逐步 logits 一致。
+
+    静态缓存是 CUDA Graph 捕获的前提：KV 张量形状与写入下标都不随步数变化。
+    """
+    m = _model()
+    ids = torch.tensor([[SOS, 5, 6, 7, 8, 9, 10]])
+    T = ids.shape[1]
+    with torch.no_grad():
+        full = m(ids)[0]
+        ref = m.create_cache(batch=1, device="cpu")
+        m.prefill(ids[:, :3], ref)
+        got_ref = [m.step(torch.tensor([t]), ref)[0] for t in ids[0, 3:].tolist()]
+
+        st = m.create_cache(batch=1, device="cpu", capacity=T + 4)
+        assert st[0]["k"].shape == (1, 2, T + 4, 8)
+        m.prefill(ids[:, :3], st)
+        got_st = [m.step(torch.tensor([t]), st)[0] for t in ids[0, 3:].tolist()]
+        assert int(st[0]["pos_t"]) == T
+        # 未写入的区域保持 0，且不被注意力看到
+        assert torch.count_nonzero(st[0]["k"][:, :, T:]) == 0
+    for a, b in zip(got_ref, got_st):
+        assert_close(a, b, atol=1e-5, rtol=1e-4)
+    assert_close(got_st[-1], full[-1], atol=1e-5, rtol=1e-4)
+
+
+def test_static_kv_with_sliding_window():
+    """静态 KV 的 mask 固定为 [S, cap]，滑动窗口下界仍生效。"""
+    m = _model(sliding_window=3)
+    ids = torch.tensor([[SOS, 5, 6, 7, 8, 9]])
+    with torch.no_grad():
+        dyn = m.create_cache(batch=1, device="cpu")
+        m.prefill(ids[:, :4], dyn)
+        a = torch.stack([m.step(torch.tensor([t]), dyn)[0]
+                         for t in ids[0, 4:].tolist()])
+        st = m.create_cache(batch=1, device="cpu", capacity=8)
+        m.prefill(ids[:, :4], st)
+        b = torch.stack([m.step(torch.tensor([t]), st)[0]
+                         for t in ids[0, 4:].tolist()])
+    assert_close(a, b, atol=1e-5, rtol=1e-4)
+
+
+def test_engine_static_kv_capacity_switch():
+    """引擎按 prompt+max_tokens 预算启用静态 KV，超预算回退，越界明确报错。"""
+    m = _model(vocab_size=256)
+    eng = InferenceEngine(m, ByteVocab(), device="cpu", vocab_size=256,
+                          kv_capacity=64)
+    cfg = SamplingConfig(temperature=0.0, rep_penalty=1.0, max_tokens=8)
+    assert eng.generate("hello", cfg).completion_tokens >= 1
+    # prompt 过长时回退动态缓存（不抛错，只 warning 一次）
+    assert eng._static_capacity(200, 8) is None
+    assert eng._static_capacity(10, 8) == 64
+
+    sess = eng.new_session(capacity=4)
+    assert sess.caches[0]["cap"] == 4
+    sess.pos = 4
+    with pytest.raises(ValueError, match="静态 KV 容量不足"):
+        sess.step(1)
+
+    # 模型不支持 capacity 时显式报错，不静默降级
+    class _Tiny:
+        def create_cache(self, batch=1, device=None, dtype=None):
+            return [{"k": torch.zeros(1, 1, 0, 8), "v": torch.zeros(1, 1, 0, 8)}]
+
+    from cloumi_infer.engine import Session
+
+    with pytest.raises(ValueError, match="不支持静态 KV"):
+        Session(_Tiny(), "cpu", capacity=8)
+
+
 def test_incremental_decoder_matches_full_decode():
     """增量解码必须与全量 decode 逐字符一致（含跨 token 的多字节字符）。"""
     from cloumi_infer.tokenizer import (ChineseVocab, HFBPEVocab,

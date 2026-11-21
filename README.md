@@ -288,11 +288,44 @@ Qwen3-0.6B（fp32，预热后取最好值）：
   `torch.set_float32_matmul_precision("high")` 只提升 1% 左右（文本一致）。
   两者都不建议在 AMD/WSL 上默认开启。
 
+#### 单条 decode：静态 KV + CUDA Graph
+
+默认的动态 KV 每步 `torch.cat` 变长，形状随步数变化，`torch.compile` 会反复重编译，
+CUDA Graph 也捕获不了（KV 是被原地写入的图输入，inductor 判定 mutated inputs 后直接放弃）。
+两个配套开关解决这个问题：
+
+| 变量 | 作用 |
+|---|---|
+| `CLOUMI_STATIC_KV=<cap>` | 预分配 `[1, hkv, cap, hd]` 的 KV，原地写入；位置用 0 维张量表示，形状与步数无关 |
+| `CLOUMI_GRAPH=1` | 把单 token step 录成 CUDA Graph，每步只做「写 token → replay」，KV 与位置的自增都在图内 |
+
+容量不足（`prompt + max_tokens > cap`）时自动回退动态缓存并 warning；
+静态路径只支持单序列，目前也只有 Llama 架构实现（Helix 走原路径）。
+
+```bash
+CLOUMI_STATIC_KV=256 CLOUMI_GRAPH=1 LD_PRELOAD=/opt/rocm/lib/libhsa-runtime64.so.1 \
+    python3 your_script.py
+```
+
+Qwen3-0.6B / RX 7650 GRE / cap=64 / 生成 32 token（端到端，含采样）：
+
+| 配置 | 吞吐 |
+|---|---:|
+| fp32 动态 KV（默认） | 22.8 tok/s |
+| fp32 静态 KV + Graph | 30.1 tok/s |
+| fp16 静态 KV + Graph | 45.5 tok/s |
+
+三种配置的输出文本逐 token 一致。纯 replay 比端到端还快约 20%
+（差值来自每步的采样与 Python 开销）；fp16 的收益最大，因为权重读带宽减半，
+而单条 decode 本质是带宽受限的 GEMV。
+
 可选加速开关（都不改变数学，默认关闭）：
 
 | 开关 | 作用 | 适用 |
 |---|---|---|
 | `CLOUMI_COMPILE=1` | 对 `model.step` 调 `torch.compile(mode="reduce-overhead")`；失败自动回退 eager 并 warning | CUDA 解码收益明显；CPU 易反复重编译，ROCm 上 `reduce-overhead` 会直接失败 |
+| `CLOUMI_STATIC_KV=<cap>` | 预分配定长 KV（原地写入，位置用张量表示），形状不随步数变化；超容量自动回退动态缓存 | 单序列 decode；多序列 / 长上下文仍走动态或分页 KV |
+| `CLOUMI_GRAPH=1` | 把静态 KV 下的单 token step 录成 CUDA Graph，每步只 replay | 需同时开 `CLOUMI_STATIC_KV`；仅 CUDA/ROCm，图绑定当次 batch 与容量 |
 | `serve --batch-mode batched --max-batch N` | 连续批处理，多条请求共用一次前向 | Llama 真批；Helix 的 SSM 状态带标量 pos，自动串行（`last_batch_stats["serial"]`） |
 | `generate_batch(..., paged=True)` | KV 存进分页块池（`PagedKVCache`），容量可精确核算；每步 gather 成连续视图 | 长上下文 / 需要块级回收；强制串行，CPU 上比连续 KV 慢 |
 | `--quant int8/int4` | 仅权重量化，降低常驻内存与读带宽 | 见上节限制；不减少计算量 |
