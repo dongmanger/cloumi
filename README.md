@@ -168,6 +168,23 @@ cloumi-infer deploy   --header helix_model_data.h --target g:\Cloumi\Cloumi-Text
   （`msm_blocks × msm_heads × head_dim² × 4B × 2`），超出边缘内存预算；旧版 QKV
   联合低秩也不再支持。
 
+## 性能基准
+
+`python -m pytest tests -q` 之外，用 `cloumi-infer bench` 在 Windows 10 / Python 3.8.10 /
+torch 2.4.1+cpu（无 GPU）实测（2026-11-21）：
+
+| 模型 | 参数 | 解码 | 生成 token | TTFT | 吞吐 |
+|---|---:|---|---:|---:|---:|
+| `text_model_v2.pt` | 7.2M | standard | 47 | 26 ms | 133.9 tok/s |
+| `text_model_v2.pt` | 7.2M | silent-dash（随机草稿 64 槽） | 50 | 12 ms | 66.6 tok/s |
+| `code_model_v3.pt`（MoE） | 85.3M | standard | 13 | 119 ms | 41.6 tok/s |
+
+- silent-dash 用随机草稿时接受率仅 1/204，**速度必然低于标准解码**，该行只验证
+  「草稿全错仍产出正确文本」的通路；要真正加速需加载训练好的 Engram 草稿权重。
+- 生成 token 少于 `--max-tokens` 是模型提前输出 EOS，不是截断。
+- `early-rise` 需要 ckpt 带 `early_exit_layers`（早退头），现有公开 ckpt 都没有，
+  因此没有真实基准数据；随机模型上的功能验证见 `tests/`。
+
 ## 与 Nucleus 的行为差异（有意）
 
 | 场景 | Nucleus | CloumiInfer |
@@ -187,4 +204,4 @@ python -m pytest tests -q
 ```
 
 覆盖：增量 vs 全量前向 `max|Δ| < 1e-5`、采样器行为、EOS/UNK 引擎路径、CLI、OpenAI 服务
-（含 SSE 一致性、并发 429）、权重互转、C 导出与部署校验。
+（含 SSE 一致性、并发 429）、权重互转、C 导出与部署校验。当前共 48 项，全部通过。

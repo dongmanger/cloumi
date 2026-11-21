@@ -154,7 +154,7 @@ loaded = load_model(path, vocab_path=None, device="cpu")# -> LoadedModel(model, 
 - [x] P4 服务：OpenAI 兼容 + SSE + Web 调试台 + 并发语义
 - [x] P5 权重：`.pt` 加载 + `convert` 自描述格式
 - [x] P6 C 后端：新版内核入库 + 导出 + deploy 校验
-- [ ] P7 文档与发布：README、benchmark 数据、`0.1.0`
+- [x] P7 文档与发布：README（含 2026-11-21 真机 CPU 基准）、`0.1.0`
 - [x] P8 解码附属物：`silent-dash`（Engram 草稿 + 主模型整段验证）与
   `early-rise`（早退层置信度提前出词），接入引擎 / CLI / 服务（`decode_mode`）
 - [x] P9 Kernifer 协议层：控制标记词表（注入式 `KerniferVocab`）、轨迹解析
@@ -234,4 +234,8 @@ numpy 初始化失败）+ pytest 8.3.5 + fastapi/uvicorn/httpx。
   内核升级 1.3.0。Memory 的静态槽按 PyTorch `view(H,S,hd)` 重解释内存
   （`(h*S+s)*hd+j`），动态槽用 `m*D+h*hd+j`。MSM 导出显式拒绝并给出每层/总内存估算。
   导出测试改为 memory/neuromod 正向 + MSM 拒绝，共 48 passed。
-- 下一步：P7 README 与 `0.1.0` 发布。
+- 2026-11-21：P7 收尾 —— README 增加真机 CPU 基准（7.2M 标准 133.9 tok/s、
+  silent-dash 随机草稿 66.6 tok/s、85.3M MoE 41.6 tok/s），版本已为 `0.1.0`；
+  测试 48 passed。P0–P11 全部完成。
+- 下一步：可选 —— `allowed_ids` 在服务请求体暴露、Kernifer 调试台展示、
+  C 端二进制对拍（需先有 g++/clang 或 ESP32 工具链）。
