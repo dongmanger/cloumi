@@ -598,3 +598,24 @@ HIP_PATH=/opt/rocm LD_LIBRARY_PATH=/opt/rocm/lib:$LD_LIBRARY_PATH python3 ...
   每步 gather + 强制串行把 kernel 数放大；CPU 上只慢 1.5x。GPU 场景默认用连续 KV。
 - `generate_batch` 的 `last_batch_stats` 在 GPU 上确认 `serial=False, max_batch_seen=8`，
   即真批处理生效。
+
+**两个常见加速手段在 ROCm/WSL 上的实测（Qwen3-0.6B，fp32，warm）**
+
+1. `torch.compile`（`compile_support.maybe_compile`）
+   - `CLOUMI_COMPILE=1` 走的 `mode="reduce-overhead"` **直接崩溃**：
+     CUDA Graph 会复用静态输出缓冲，而 `llama.py` 的 KV cache 是
+     `k = torch.cat([prev_k, k], dim=2)` 每步增长的张量，第二次 run 就报
+     `accessing tensor output of CUDAGraphs that has been overwritten`。
+     ROCm 的 hipGraph 复现同样语义，不是 torch 版本问题；除非把 KV 改成
+     预分配定长 + 原地写入（会牵动整条 decode 路径），否则该模式不可用。
+   - 绕开 CUDA Graph、手动 `torch.compile(model.step, mode="default", dynamic=True)`：
+     首次编译 **91.8 s**，之后单条 **34.6 tok/s**（同脚本 eager 约 26.5），
+     约 +30%；但编译等待对交互式服务不可接受，且 `dynamic=True` 下形状变化仍会重编译。
+     结论：**不作为默认**，保留开关即可。
+2. `torch.set_float32_matmul_precision("high")`（ROCm 上等价于允许 TF32 类降精度）
+   - single **28.1 → 28.5 tok/s（+1.4%）**，batch4 **70.2 → 70.8 tok/s（+0.9%）**，
+     输出文本完全一致。
+   - 收益几乎为零，印证前面的判断：decode 是 kernel-launch bound，不是算力 bound，
+     降精度只影响 matmul 的计算时间，不影响 28 层 × 约 7 个小 kernel 的排队开销。
+     因此**不做全局设置**，也不写进 `InferenceEngine`。
+

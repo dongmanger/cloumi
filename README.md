@@ -282,12 +282,17 @@ Qwen3-0.6B（fp32，预热后取最好值）：
 - 也可用 AetherFlow 的 `hip` 后端（ctypes 直连 ROCm，不依赖 torch/cupy），
   4096³ fp32 为 52.7 ms / 2.61 TFLOPS；但它每次执行都会重传权重，
   单 token 场景需配合 `capture`（hipGraph）把权重驻留显存。
+- 两个常见加速手段在 ROCm 上收益有限：`CLOUMI_COMPILE=1` 的
+  `mode="reduce-overhead"` 会因 CUDA Graph 与 KV cache 增长冲突直接报错，
+  手动改 `mode="default", dynamic=True` 首次编译约 92 s、吞吐仅 +30%；
+  `torch.set_float32_matmul_precision("high")` 只提升 1% 左右（文本一致）。
+  两者都不建议在 AMD/WSL 上默认开启。
 
 可选加速开关（都不改变数学，默认关闭）：
 
 | 开关 | 作用 | 适用 |
 |---|---|---|
-| `CLOUMI_COMPILE=1` | 对 `model.step` 调 `torch.compile(mode="reduce-overhead")`；失败自动回退 eager 并 warning | CUDA 解码收益明显；CPU 易反复重编译 |
+| `CLOUMI_COMPILE=1` | 对 `model.step` 调 `torch.compile(mode="reduce-overhead")`；失败自动回退 eager 并 warning | CUDA 解码收益明显；CPU 易反复重编译，ROCm 上 `reduce-overhead` 会直接失败 |
 | `serve --batch-mode batched --max-batch N` | 连续批处理，多条请求共用一次前向 | Llama 真批；Helix 的 SSM 状态带标量 pos，自动串行（`last_batch_stats["serial"]`） |
 | `generate_batch(..., paged=True)` | KV 存进分页块池（`PagedKVCache`），容量可精确核算；每步 gather 成连续视图 | 长上下文 / 需要块级回收；强制串行，CPU 上比连续 KV 慢 |
 | `--quant int8/int4` | 仅权重量化，降低常驻内存与读带宽 | 见上节限制；不减少计算量 |
