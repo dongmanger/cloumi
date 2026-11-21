@@ -15,6 +15,7 @@ from .compile_support import maybe_compile
 from .decode import early_rise_stream, silent_dash_stream
 from .model_base import prefill_logits
 from .sampling import EOS, PAD, SOS, Sampler, SamplingConfig
+from .tokenizer import IncrementalDecoder
 
 
 @dataclass
@@ -174,7 +175,11 @@ class InferenceEngine:
         # 强制前缀已作为条件喂入，同时计入生成结果（不经过采样）
         gen: list[int] = list(prefix)
         steps: list[dict] = []
-        prev = ""
+        out: list[str] = []
+        # 增量解码：每 token 只解码新增字节，避免每步全量 decode(gen) 的 O(n²)
+        dec = IncrementalDecoder(self.vocab)
+        # 前缀文本原本并入第一个 delta 输出；生成 0 token 时仍为空
+        pending = dec.feed_many(gen)
         t0 = time.perf_counter()
         ttft = 0.0
         stats: dict = {}
@@ -201,12 +206,14 @@ class InferenceEngine:
 
         for tok in source:
             gen.append(tok)
-            now = self.decode(gen)
-            delta = now[len(prev):]
-            prev = now
+            delta = dec.feed(tok)
+            if pending:
+                delta = pending + delta
+                pending = ""
             if delta:
                 if ttft == 0.0:
                     ttft = (time.perf_counter() - t0) * 1000.0
+                out.append(delta)
                 yield delta
 
             if return_steps:
@@ -220,7 +227,7 @@ class InferenceEngine:
             stats = {"early": taken.count("early"),
                      "final": taken.count("final")}
         result = GenerationResult(
-            text=prev,
+            text="".join(out),
             prompt_tokens=len(ids),
             completion_tokens=n_out,
             ttft_ms=round(ttft, 2),

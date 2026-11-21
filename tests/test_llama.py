@@ -120,3 +120,33 @@ def test_engine_drives_llama_lm():
     single = torch.tensor([sampler.logits_to_token(logits[i], g)
                            for i, g in enumerate([[], [4], [5, 6]])])
     assert torch.equal(batched, single)
+
+
+def test_incremental_decoder_matches_full_decode():
+    """增量解码必须与全量 decode 逐字符一致（含跨 token 的多字节字符）。"""
+    from cloumi_infer.tokenizer import (ChineseVocab, HFBPEVocab,
+                                        IncrementalDecoder, _B2U)
+
+    samples = ["你好，世界", "abc中文", ""]
+    for vocab in (ByteVocab(), ChineseVocab()):
+        for text in samples:
+            ids = vocab.encode(text)
+            dec = IncrementalDecoder(vocab)
+            assert "".join(dec.feed(t) for t in ids) == vocab.decode(ids)
+
+    # byte-level BPE：一个中文字符被拆成 3 个 token，尾部字节需暂存等补齐
+    pieces = [_B2U[b] for b in "你".encode("utf-8")]
+    hf = HFBPEVocab({c: i + 4 for i, c in enumerate(pieces)}, [])
+    dec = IncrementalDecoder(hf)
+    out = [dec.feed(hf.tok2id[c]) for c in pieces]
+    assert out[:2] == ["", ""] and "".join(out) == "你"
+
+
+def test_stream_text_matches_non_stream():
+    """流式 delta 拼接后的文本与非流式结果一致。"""
+    m = _model(vocab_size=256)
+    eng = InferenceEngine(m, ByteVocab(), device="cpu", vocab_size=256)
+    cfg = SamplingConfig(temperature=0.0, rep_penalty=1.0, max_tokens=16)
+    streamed = "".join(x for x in eng.generate("hello", cfg, stream=True)
+                       if isinstance(x, str))
+    assert streamed == eng.generate("hello", cfg).text

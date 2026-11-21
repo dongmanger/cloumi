@@ -393,6 +393,59 @@ class HFBPEVocab:
         return cls(vocab, merges, specials)
 
 
+class IncrementalDecoder:
+    """token 流 -> 文本增量（流式解码专用，避免每步全量 decode 的 O(n²)）。
+
+    字节级词表（ByteVocab / HFBPEVocab）的单个 token 可能只是某个 UTF-8
+    字符的一部分，因此保留不完整尾部字节，等后续 token 补齐；字符级词表
+    （ChineseVocab / BPEVocab）的 token 恒为完整字符。
+    """
+
+    def __init__(self, vocab):
+        self.vocab = vocab
+        self.pending = b""
+
+    def feed(self, tok: int) -> str:
+        self.pending += self._bytes(tok)
+        buf = self.pending
+        if not buf:
+            return ""
+        # 从长到短找可安全解码的前缀；尾部 1~3 字节可能是不完整字符
+        for cut in range(len(buf), -1, -1):
+            try:
+                text = buf[:cut].decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if cut == len(buf):
+                self.pending = b""
+                return text
+            if len(buf) - cut <= 3:
+                self.pending = buf[cut:]
+                return text
+            # 残尾超过 3 字节说明混入非法字节：整段 replace 掉，保证持续推进
+            self.pending = b""
+            return buf.decode("utf-8", errors="replace")
+        return ""
+
+    def feed_many(self, tokens) -> str:
+        return "".join(self.feed(t) for t in tokens)
+
+    def _bytes(self, tok: int) -> bytes:
+        """单个 token 对应的 UTF-8 字节；特殊 token 返回空。"""
+        v = self.vocab
+        tok = int(tok)
+        if isinstance(v, ByteVocab):
+            return bytes((tok - 4,)) if 4 <= tok < v.vocab_size else b""
+        if isinstance(v, HFBPEVocab):
+            text = v.id2tok.get(tok)
+            if not text or text in v.specials:
+                return b""
+            return bytes(v.u2b[c] for c in text if c in v.u2b)
+        if tok in (0, 2, 3):          # PAD / SOS / EOS
+            return b""
+        return v.decode([tok]).encode("utf-8")
+
+
 def build_vocab_from_data(data_path: str, max_vocab: int = 512) -> ChineseVocab:
     """从数据构建词表（按 DATA_CHARS 顺序）
 

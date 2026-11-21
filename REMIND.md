@@ -408,8 +408,10 @@ onnxruntime）。本机仍无 CUDA，CUDA 路径测试需 `skipif`。
   —— 均为单进程实测值，跨进程有 ±10% 波动，只用于量级比较。
   - Helix 真实模型 `models/nucleus_helix_zh_base.pt`（6.3M 参数 / 24.05 MiB）：
     - 纯 `model.step` 循环：6.4–7.6 ms/tok（131–162 tok/s）；
-    - 引擎 `generate_batch`：约 140 tok/s。**差值来自 `engine._stream` 每 token
-      都 `self.decode(gen)`（O(n²) 文本拼接）**，长输出时这部分占比更高；
+    - 引擎 `generate_batch`：约 140 tok/s（32 token 输出）。与裸 step 的差值主要来自
+      prompt 的 prefill token 也耗时但只计 completion（约 35 次前向产出 32 token，
+      效率 91%）以及每 token 的采样/切片 Python 开销 —— **文本解码不是瓶颈**，
+      见下方微基准实测；
     - prefill（逐 token 喂）4/32/128 token 均约 145 tok/s —— Helix 没有并行
       prefill，`prefill` 只是 step 的循环封装；
     - 量化：fp32 24.05 MiB → int8 11.68 MiB（-51%）/ 90.2 tok/s；
@@ -432,6 +434,14 @@ onnxruntime）。本机仍无 CUDA，CUDA 路径测试需 `skipif`。
     M6 的原地化主要省分配，对 CPU 小 batch 不是瓶颈。
   - Qwen3-0.6B 权重加载失败：HF loader 严格拒绝 Qwen3 独有的
     `self_attn.q_norm/k_norm`，属当前支持边界（仅 Llama 架构）。
-- 下一步（可选）：`engine._stream` 改增量 decode（去掉 O(n²) 拼接）；
-  PagedKVCache 真正接入 attention、Helix 附属结构的图后端覆盖、
+- 2026-11-21：**流式解码改增量 `IncrementalDecoder`**（`tokenizer.py`，
+  engine `_stream` 与 scheduler `_emit` 共用）——原实现每个 token 都
+  `decode(gen)` 全量再差分，是 O(n²)。纯文本微基准（真实中文词表）：
+  32/128/512/1024 token = 全量 0.1/2.0/19.1/54.7 ms，增量 0.0/0.3/0.6/1.2 ms。
+  CPU Helix（6.5 ms/token）下这些毫秒被模型耗时淹没，**A/B 差异在噪声内**；
+  但快模型 / GPU（0.1–0.3 ms/token）与长输出（≥512 token）下是数量级改善。
+  字节级词表（ByteVocab / HFBPEVocab）按 UTF-8 边界保留残尾字节，跨 token
+  的多字节字符不会出 `�`；等价性由 `test_incremental_decoder_matches_full_decode`
+  与 `test_stream_text_matches_non_stream` 覆盖（107 passed, 4 skipped）。
+- 下一步（可选）：PagedKVCache 真正接入 attention、Helix 附属结构的图后端覆盖、
   CUDA 真机跑 `scripts/verify_aetherflow_cuda.py` 与 `CLOUMI_COMPILE=1` 基准。

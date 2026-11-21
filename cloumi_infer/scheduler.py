@@ -28,6 +28,7 @@ import torch
 from .engine import GenerationResult
 from .model_base import prefill_logits
 from .sampling import EOS, SOS, Sampler, SamplingConfig
+from .tokenizer import IncrementalDecoder
 
 
 @dataclass
@@ -50,6 +51,9 @@ class Sequence:
     out_text: str = ""
     t0: float = 0.0
     ttft_ms: float = 0.0
+    # 增量解码（避免每步全量 decode(gen_ids) 的 O(n²)）
+    dec: Optional[IncrementalDecoder] = None
+    pending_text: str = ""
 
 
 class ContinuousBatcher:
@@ -123,6 +127,9 @@ class ContinuousBatcher:
                 prompt_tokens=len(prompt_ids),
                 t0=time.perf_counter(),
             )
+            seq.dec = IncrementalDecoder(self.vocab)
+            # 强制前缀原本并入首个 delta；生成 0 token 时结果仍为空
+            seq.pending_text = seq.dec.feed_many(seq.gen_ids)
             self._pending.append(seq)
             self.stats["added"] += 1
         return rid
@@ -273,9 +280,13 @@ class ContinuousBatcher:
 
     def _emit(self, s: Sequence, tok: int) -> None:
         s.gen_ids.append(tok)
-        now = self.vocab.decode(list(s.gen_ids))
-        delta = now[len(s.out_text):]
-        s.out_text = now
+        if s.dec is None:
+            s.dec = IncrementalDecoder(self.vocab)
+        delta = s.dec.feed(tok)
+        if s.pending_text:
+            delta = s.pending_text + delta
+            s.pending_text = ""
+        s.out_text += delta
         if delta and s.ttft_ms == 0.0:
             s.ttft_ms = (time.perf_counter() - s.t0) * 1000.0
         if self.return_steps:
