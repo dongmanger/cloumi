@@ -29,8 +29,9 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
-from ..engine import GenerationResult, InferenceEngine
+from ..engine import GenerationResult
 from ..registry import load_model
+from ..router import ReplicaPool, build_replicas
 from ..sampling import SamplingConfig
 from .rag_flow import RagFlow, extract_prompt, ground_answer
 
@@ -43,7 +44,7 @@ _STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 @dataclass
 class ModelEntry:
     name: str
-    engine: InferenceEngine
+    engine: ReplicaPool
     ckpt: str
     params: int
 
@@ -51,12 +52,14 @@ class ModelEntry:
 def load_entries(specs: list, device: str = "cpu",
                  draft_specs: Optional[dict] = None,
                  draft_slots: Optional[int] = None,
-                 prefix_cache_size: Optional[int] = None) -> dict:
+                 prefix_cache_size: Optional[int] = None,
+                 replicas: int = 1, route_tokens: int = 64) -> dict:
     """specs: [(name, path)] -> {name: ModelEntry}
 
     draft_specs: {name: draft_path}，为指定模型挂 SilentDash 草稿；
     draft_slots: 无草稿权重时用随机草稿（仅通路验证）；
-    prefix_cache_size: SSM 状态快照前缀缓存条目数（None 默认 16，0 关闭）。
+    prefix_cache_size: SSM 状态快照前缀缓存条目数（None 默认 16，0 关闭）；
+    replicas / route_tokens: 同机副本数与前缀 hash 路由长度。
     """
     entries = {}
     draft_specs = draft_specs or {}
@@ -92,15 +95,17 @@ def load_entries(specs: list, device: str = "cpu",
                   f"{'（随机初始化）' if state is None else ''}", flush=True)
         entries[name] = ModelEntry(
             name=name,
-            engine=InferenceEngine(loaded.model, loaded.vocab, device=device,
-                                   vocab_size=loaded.vocab_size, draft=draft,
-                                   prefix_cache_size=prefix_cache_size),
+            engine=build_replicas(
+                loaded.model, loaded.vocab, device=device,
+                vocab_size=loaded.vocab_size, draft=draft,
+                prefix_cache_size=prefix_cache_size,
+                replicas=replicas, route_tokens=route_tokens),
             ckpt=os.path.basename(str(path)),
             params=n_params,
         )
         print(f"[load] {name} params={n_params:,} "
-              f"vocab={loaded.vocab_size} in {time.time() - t0:.1f}s",
-              flush=True)
+              f"vocab={loaded.vocab_size} replicas={replicas} "
+              f"in {time.time() - t0:.1f}s", flush=True)
     return entries
 
 
@@ -296,6 +301,7 @@ def create_app(entries: dict, gate: Optional[Gate] = None,
             },
             "models": [
                 {"id": k, "params": v.params, "ckpt": v.ckpt,
+                 "replicas": len(getattr(v.engine, "engines", [v.engine])),
                  "prefix_cache": (v.engine.prefix_cache.stats()
                                   if getattr(v.engine, "prefix_cache", None)
                                   else {})}

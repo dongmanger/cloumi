@@ -455,7 +455,9 @@ def _cmd_serve(args) -> int:
     entries = load_entries(specs, _resolve_device(args.device),
                            draft_specs=draft_specs,
                            draft_slots=getattr(args, "draft_slots", None),
-                           prefix_cache_size=args.prefix_cache)
+                           prefix_cache_size=args.prefix_cache,
+                           replicas=args.replicas,
+                           route_tokens=args.route_tokens)
 
     rag = None
     kb = (args.knowledge or "").strip()
@@ -472,8 +474,8 @@ def _cmd_serve(args) -> int:
                      batch_mode=args.batch_mode)
     print(f"[serve] http://{args.host}:{args.port}  模型={list(entries)}  "
           f"排队上限={args.max_queue}  batch={args.batch_mode}"
-          f"(max_batch={args.max_batch})  prefix_cache={args.prefix_cache}",
-          flush=True)
+          f"(max_batch={args.max_batch})  prefix_cache={args.prefix_cache}  "
+          f"replicas={args.replicas}", flush=True)
     uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
     return 0
 
@@ -600,6 +602,10 @@ def build_parser() -> argparse.ArgumentParser:
                          default=16,
                          help="SSM 状态快照前缀缓存条目数（0=关闭，仅 Helix 生效；"
                               "命中统计见 /healthz）")
+    p_serve.add_argument("--replicas", type=int, default=1,
+                         help="同机 engine 副本数（共享权重，按前缀 hash 路由）")
+    p_serve.add_argument("--route-tokens", dest="route_tokens", type=int,
+                         default=64, help="前缀 hash 使用的 token 数")
     p_serve.add_argument("--knowledge", default=None,
                          help="知识库目录（启用 RAG）；不填则关闭")
     p_serve.add_argument("--rag-threshold", type=float, default=0.7)

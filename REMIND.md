@@ -613,6 +613,26 @@ onnxruntime）。本机仍无 CUDA，CUDA 路径测试需 `skipif`。
   用 `--prefix-cache N`（默认 0，不改变单请求内存占用）。
 - 下一步：多 worker / 网关按前缀 hash 路由（快照可跨机传，单机先做进程内 LRU）。
 
+### 同机多副本 + 前缀哈希路由
+
+- 新增 `cloumi_infer/router.py`：`ReplicaPool(engines, route_tokens=64)`，接口与
+  `InferenceEngine` 对齐（`generate / generate_batch / encode / decode /
+  last_batch_stats / prefix_cache.stats()`），`ModelEntry.engine` 直接换成 pool。
+- 路由：只 hash prompt 的前 `route_tokens` 个 token（crc32 → 副本下标），同一前缀
+  恒等同一副本，前缀不同自然摊开；不做额外负载均衡，避免破坏快照亲和。
+- 副本共享权重（只读推理、`model.eval()`），所以同设备 N 副本**不增加算力**；
+  收益是前缀缓存分区、批处理队列隔离、以及将来多机网关的同构路由语义。
+  多设备时用 `build_replicas(model, ..., devices=["cuda:0", "cuda:1"])`，
+  非首设备走 `deepcopy(model).to(dev)`。
+- `generate_batch` 按副本分组后逐组调用对应 engine，再按原下标拼回；
+  `last_batch_stats` 聚合（groups / max_batch_seen / prefix_hits / preempted）。
+- 服务：`serve --replicas N --route-tokens K`（默认 1 / 64），`/healthz` 的
+  `replicas` 与 `prefix_cache`（各副本求和）直接可读。
+- 限制（显式）：组间当前串行执行（CPU 上避免 torch 线程超订），跨设备并行需要
+  按设备分线程后再评估；不同 cache 类型的副本会直接报错，不做隐式降级。
+- 验证：`tests/test_router.py` 5 项（亲和/分布、共享权重输出一致、批处理分组
+  与顺序、统计聚合、类型不一致报错）；全量 **150 passed, 4 skipped**。
+
 ## WSL + AMD 显卡实测（2026-11-21）
 
 目标：在 Windows 主机（torch 2.4.1+cpu、无 HIP SDK）之外，用 WSL2 的 DXG 直通
