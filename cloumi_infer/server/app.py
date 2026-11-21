@@ -2,6 +2,7 @@
 
 接口：
     GET  /healthz
+    GET  /metrics               进程内指标（按模型分桶，JSON）
     GET  /v1/models
     POST /v1/chat/completions   支持 stream=true（SSE）
     GET  /                      内置 Web 调试台
@@ -9,6 +10,7 @@
 并发语义（显式，不做隐式串行）：
     - 单进程 CPU 推理，所有生成由一把全局锁串行执行；
     - 除正在执行的 1 个请求外，最多再排队 max_queue 个，超出立即返回 429；
+    - 可选按模型配额（--model-quota NAME=N），每模型独立计数，超限 429；
     - 流式请求占用队列位直到生成结束或客户端断开（断开后 worker 尽快停止）。
 """
 
@@ -30,6 +32,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from ..engine import GenerationResult
+from ..metrics import Metrics
 from ..registry import load_model
 from ..router import ReplicaPool, build_replicas
 from ..sampling import SamplingConfig
@@ -124,6 +127,35 @@ class Gate:
 
     def leave(self) -> None:
         self._slots.release()
+
+
+class Quota:
+    """按模型限制「执行中 + 排队中」的请求数；未配置或 <=0 表示不限制。
+
+    与全局 Gate 并存：Gate 控整个进程的总排队，Quota 控单模型占用，
+    避免一个模型（例如超长上下文）把全局闸门全部吃满。
+    """
+
+    def __init__(self, limits: Optional[dict] = None):
+        self.limits = {}
+        for name, value in (limits or {}).items():
+            n = int(value)
+            if n > 0:
+                self.limits[str(name)] = n
+        self._slots = {name: threading.BoundedSemaphore(n)
+                       for name, n in self.limits.items()}
+
+    def limit(self, model: str) -> int:
+        return self.limits.get(str(model), 0)
+
+    def try_enter(self, model: str) -> bool:
+        sem = self._slots.get(str(model))
+        return True if sem is None else sem.acquire(blocking=False)
+
+    def leave(self, model: str) -> None:
+        sem = self._slots.get(str(model))
+        if sem is not None:
+            sem.release()
 
 
 # ---------------------------------------------------------------- 参数
@@ -273,9 +305,17 @@ class BatchRunner:
 
 def create_app(entries: dict, gate: Optional[Gate] = None,
                rag: Optional[RagFlow] = None, max_batch: int = 1,
-               max_seq: int = 2048, batch_mode: str = "serial") -> FastAPI:
+               max_seq: int = 2048, batch_mode: str = "serial",
+               quotas: Optional[dict] = None) -> FastAPI:
     app = FastAPI(title="CloumiInfer", version="0.1.0")
     gate = gate or Gate()
+    quota = Quota(quotas)
+    metrics = Metrics()
+    for name in entries:
+        metrics.ensure(name)
+    # 供测试/运维直接查看，避免再包一层
+    app.state.metrics = metrics
+    app.state.quota = quota
     default_model = next(iter(entries), None)
     batch_mode = str(batch_mode or "serial").lower()
     if batch_mode not in ("serial", "batched"):
@@ -302,12 +342,31 @@ def create_app(entries: dict, gate: Optional[Gate] = None,
             "models": [
                 {"id": k, "params": v.params, "ckpt": v.ckpt,
                  "replicas": len(getattr(v.engine, "engines", [v.engine])),
+                 "quota": quota.limit(k),
                  "prefix_cache": (v.engine.prefix_cache.stats()
                                   if getattr(v.engine, "prefix_cache", None)
                                   else {})}
                 for k, v in entries.items()
             ],
         }
+
+    @app.get("/metrics")
+    def metrics_view():
+        snap = metrics.snapshot()
+        for name, entry in entries.items():
+            d = snap["models"].setdefault(name, {})
+            d["replicas"] = len(getattr(entry.engine, "engines", [entry.engine]))
+            d["quota"] = quota.limit(name)
+            d["prefix_cache"] = (entry.engine.prefix_cache.stats()
+                                 if getattr(entry.engine, "prefix_cache", None)
+                                 else {})
+            d["last_batch_stats"] = dict(
+                getattr(entry.engine, "last_batch_stats", None) or {})
+        snap["gate"] = {"max_queue": gate.max_queue,
+                        "quotas": dict(quota.limits)}
+        snap["batch"] = {"mode": batch_mode,
+                         "stats": dict(runner.stats) if runner else {}}
+        return snap
 
     @app.get("/v1/models")
     def list_models():
@@ -344,18 +403,32 @@ def create_app(entries: dict, gate: Optional[Gate] = None,
             raise ValueError("该模型 checkpoint 不含 EarlyRise 早退头")
         return entry, prompt, sentences, cfg
 
+    def _release(entry) -> None:
+        """闸门位与模型配额必须成对释放（含异常/断开路径）。"""
+        gate.leave()
+        quota.leave(entry.name)
+
     # ---- 非流式 ----
-    def _generate_sync(entry, prompt, cfg, debug: bool):
+    def _generate_sync(entry, prompt, cfg, debug: bool, t_enter: float):
         with gate.lock:
             try:
+                metrics.wait(entry.name,
+                             (time.perf_counter() - t_enter) * 1000.0)
                 if debug:
-                    return entry.engine.generate(prompt, cfg, return_steps=True)
-                return entry.engine.generate(prompt, cfg)
+                    r = entry.engine.generate(prompt, cfg, return_steps=True)
+                else:
+                    r = entry.engine.generate(prompt, cfg)
+                metrics.finished(entry.name, r)
+                return r
+            except BaseException:
+                metrics.error(entry.name)
+                raise
             finally:
-                gate.leave()
+                _release(entry)
 
-    async def _blocking(entry, prompt, cfg, debug):
-        return await run_in_threadpool(_generate_sync, entry, prompt, cfg, debug)
+    async def _blocking(entry, prompt, cfg, debug, t_enter):
+        return await run_in_threadpool(_generate_sync, entry, prompt, cfg,
+                                       debug, t_enter)
 
     def _response(rid, created, model, text, r, cfg, debug, sentences):
         body = {
@@ -384,24 +457,34 @@ def create_app(entries: dict, gate: Optional[Gate] = None,
 
     # ---- 流式 ----
     def _stream_worker(entry, prompt, cfg, out: queue.Queue,
-                       cancel: threading.Event):
+                       cancel: threading.Event, t_enter: float):
+        result = None
         try:
             with gate.lock:
+                metrics.wait(entry.name,
+                             (time.perf_counter() - t_enter) * 1000.0)
                 for item in entry.engine.generate(prompt, cfg, stream=True):
+                    if isinstance(item, dict) and "__result__" in item:
+                        result = item["__result__"]
                     if cancel.is_set():
                         break
                     out.put(item)
+            # 客户端提前断开时可能没拿到统计，仍记一次生成（按已知/0 计）
+            metrics.finished(entry.name, result or GenerationResult(text=""),
+                             stream=True)
         except BaseException as e:  # noqa: BLE001 - 必须把异常送回主线程
+            metrics.error(entry.name)
             out.put({"__error__": f"{type(e).__name__}: {e}"})
         finally:
             out.put({"__done__": True})
-            gate.leave()
+            _release(entry)
 
-    async def _sse(entry, prompt, cfg, rid, created, model, sentences):
+    async def _sse(entry, prompt, cfg, rid, created, model, sentences,
+                   t_enter):
         out: queue.Queue = queue.Queue()
         cancel = threading.Event()
         th = threading.Thread(target=_stream_worker,
-                              args=(entry, prompt, cfg, out, cancel),
+                              args=(entry, prompt, cfg, out, cancel, t_enter),
                               daemon=True)
         th.start()
         loop = asyncio.get_running_loop()
@@ -452,7 +535,17 @@ def create_app(entries: dict, gate: Optional[Gate] = None,
         except LookupError as e:
             return JSONResponse({"error": str(e)}, status_code=503)
 
+        metrics.request(entry.name)
+        t_enter = time.perf_counter()
+        if not quota.try_enter(entry.name):
+            metrics.reject(entry.name, "quota")
+            return JSONResponse(
+                {"error": f"模型 {entry.name} 并发配额已满"
+                          f"（上限 {quota.limit(entry.name)}），请稍后重试"},
+                status_code=429)
         if not gate.try_enter():
+            quota.leave(entry.name)
+            metrics.reject(entry.name, "queue")
             return JSONResponse(
                 {"error": f"服务繁忙（排队上限 {gate.max_queue}），请稍后重试"},
                 status_code=429)
@@ -465,7 +558,8 @@ def create_app(entries: dict, gate: Optional[Gate] = None,
         if stream:
             headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
             return StreamingResponse(
-                _sse(entry, prompt, cfg, rid, created, entry.name, sentences),
+                _sse(entry, prompt, cfg, rid, created, entry.name, sentences,
+                     t_enter),
                 media_type="text/event-stream", headers=headers)
 
         # 批处理只接 standard 解码；silent-dash / early-rise 是单序列算法，
@@ -473,16 +567,20 @@ def create_app(entries: dict, gate: Optional[Gate] = None,
         use_batch = runner is not None and cfg.decode_mode == "standard"
         if use_batch:
             try:
+                metrics.wait(entry.name,
+                             (time.perf_counter() - t_enter) * 1000.0)
                 fut = runner.submit(entry, prompt, cfg, debug)
                 r = await asyncio.wrap_future(fut)
+                metrics.finished(entry.name, r)
             except Exception as e:
+                metrics.error(entry.name)
                 return JSONResponse({"error": f"{type(e).__name__}: {e}"},
                                     status_code=500)
             finally:
-                gate.leave()
+                _release(entry)
         else:
             try:
-                r = await _blocking(entry, prompt, cfg, debug)
+                r = await _blocking(entry, prompt, cfg, debug, t_enter)
             except Exception as e:  # 闸门已在 _generate_sync 释放
                 return JSONResponse({"error": f"{type(e).__name__}: {e}"},
                                     status_code=500)

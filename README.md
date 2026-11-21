@@ -212,11 +212,16 @@ cloumi-infer serve --model a=runs/a/model.pt --model b=runs/b/model.pt \
                    --knowledge data/kb --max-queue 8 --prefix-cache 32
 ```
 
-- `GET /healthz`、`GET /v1/models`、`GET /`（Web 调试台）；`/healthz` 里每个模型的
-  `prefix_cache` 给出命中次数 / 节省 token 数 / 当前条目。
+- `GET /healthz`、`GET /metrics`、`GET /v1/models`、`GET /`（Web 调试台）；`/healthz` 里
+  每个模型的 `prefix_cache` 给出命中次数 / 节省 token 数 / 当前条目。
+- `GET /metrics`：按模型分桶的进程内指标（JSON）——请求数、429 拒绝（按排队 / 配额
+  归因）、错误数、生成次数、排队等待、TTFT / 总时延均值、输出 token 数，并附带
+  `prefix_cache`、`last_batch_stats`、`gate.max_queue`、`batch.stats` 与全局 `totals`。
 - `--prefix-cache N`：SSM 状态快照前缀缓存（默认 16，`0` 关闭；仅 Helix 生效）。
 - `--replicas N / --route-tokens K`：同机副本数与前缀 hash 长度；同一前缀恒等
   同一副本，`/healthz` 的 `prefix_cache` 为各副本聚合值。
+- `--model-quota NAME=N`：按模型限制「执行中 + 排队中」的请求数（`0` 不限，可重复）；
+  与全局 `--max-queue` 并存，超限返回 429 并计入 `rejected_quota`。
 - `POST /v1/chat/completions`：兼容 `messages / model / stream / max_tokens / temperature /
   top_k / repetition_penalty / seed / force_prefix / ban_leading_punct / min_gen`；
   `debug=true` 时附带 `cloumi_debug`（TTFT、总时长、tok/s、逐步 token、检索上下文）。
@@ -347,6 +352,7 @@ Qwen3-0.6B / RX 7650 GRE / cap=64 / 生成 32 token（端到端，含采样）�
 | `serve --batch-mode batched --max-batch N` | 连续批处理，多条请求共用一次前向 | Llama 走 KV 拼批；Helix 走固定状态拼批（`batched_decode_kind="ssm"`），engram / MSM 配置下自动回退串行 |
 | `InferenceEngine(prefix_cache_size=N)` | SSM 状态快照前缀缓存：`hash(prefix) → 整份 cache clone`，命中即跳过该段 prefill；`0` 关闭，默认 16 项 LRU | 仅 Helix（无增长型 KV）；静态 KV / CUDA Graph / 分页模式不走 |
 | `serve --replicas N` | 同机 N 个 engine 副本，按 prompt 前缀 hash 路由（`ReplicaPool`，接口与 engine 对齐） | 同设备副本共享权重，不增加算力，收益是前缀缓存分区与队列隔离；多设备用 `build_replicas(devices=[...])` |
+| `serve --model-quota NAME=N` | 每模型独立信号量，限制执行 + 排队请求数；超限 429 | 多模型共用一个进程时防止单模型吃满全局闸门；统计见 `/metrics` |
 | `generate_batch(..., paged=True)` | KV 存进分页块池（`PagedKVCache`），容量可精确核算；每步 gather 成连续视图 | 长上下文 / 需要块级回收；强制串行，CPU 上比连续 KV 慢 |
 | `--quant int8/int4` | 仅权重量化，降低常驻内存与读带宽 | 见上节限制；不减少计算量 |
 
@@ -431,5 +437,5 @@ python -m pytest tests -q
 （含 Helix hadamard/route_gate/rwkv_cm）、并行 prefill 与分页 KV 一致性、INT8/INT4
 量化误差、HLM 步进优化回归、结构化约束（regex/JSON Schema/EBNF 自动机与掩码时机）、
 batch-invariant 采样、SSM 状态快照前缀缓存（命中/前缀扩展/clone 隔离/LRU）、
-多副本前缀哈希路由、C 导出与部署校验。
-当前共 154 项：150 通过，4 项需 CUDA / 可选依赖而跳过。
+多副本前缀哈希路由、服务指标与按模型配额（计数/429 归因/配额隔离）、C 导出与部署校验。
+当前共 160 项：156 通过，4 项需 CUDA / 可选依赖而跳过。

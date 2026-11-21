@@ -469,13 +469,32 @@ def _cmd_serve(args) -> int:
         print(f"[rag] 知识条目 {len(rag.kb)} 条，自动启用阈值 {args.rag_threshold}",
               flush=True)
 
+    quotas = {}
+    for raw in (getattr(args, "model_quota", None) or []):
+        name, sep, value = str(raw).partition("=")
+        if not sep:
+            print(f"--model-quota 需要 NAME=N 形式，收到：{raw}", file=sys.stderr)
+            return 2
+        try:
+            n = int(value)
+        except ValueError:
+            print(f"--model-quota 的 N 必须是整数，收到：{raw}", file=sys.stderr)
+            return 2
+        if n < 0:
+            print(f"--model-quota 的 N 不能为负，收到：{raw}", file=sys.stderr)
+            return 2
+        quotas[name.strip()] = n
+        if name.strip() not in entries:
+            print(f"[serve] 警告：配额里指定的模型 {name.strip()} 未加载，"
+                  "该配置不会生效", file=sys.stderr, flush=True)
+
     app = create_app(entries, Gate(args.max_queue), rag,
                      max_batch=args.max_batch, max_seq=args.max_seq,
-                     batch_mode=args.batch_mode)
+                     batch_mode=args.batch_mode, quotas=quotas)
     print(f"[serve] http://{args.host}:{args.port}  模型={list(entries)}  "
           f"排队上限={args.max_queue}  batch={args.batch_mode}"
           f"(max_batch={args.max_batch})  prefix_cache={args.prefix_cache}  "
-          f"replicas={args.replicas}", flush=True)
+          f"replicas={args.replicas}  quotas={quotas or '不限'}", flush=True)
     uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
     return 0
 
@@ -606,6 +625,10 @@ def build_parser() -> argparse.ArgumentParser:
                          help="同机 engine 副本数（共享权重，按前缀 hash 路由）")
     p_serve.add_argument("--route-tokens", dest="route_tokens", type=int,
                          default=64, help="前缀 hash 使用的 token 数")
+    p_serve.add_argument("--model-quota", dest="model_quota", action="append",
+                         default=[],
+                         help="按模型限制并发请求数，NAME=N（0=不限，可重复；"
+                              "超限返回 429，统计见 /metrics）")
     p_serve.add_argument("--knowledge", default=None,
                          help="知识库目录（启用 RAG）；不填则关闭")
     p_serve.add_argument("--rag-threshold", type=float, default=0.7)

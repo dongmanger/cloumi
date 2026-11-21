@@ -633,6 +633,33 @@ onnxruntime）。本机仍无 CUDA，CUDA 路径测试需 `skipif`。
 - 验证：`tests/test_router.py` 5 项（亲和/分布、共享权重输出一致、批处理分组
   与顺序、统计聚合、类型不一致报错）；全量 **150 passed, 4 skipped**。
 
+### 服务指标与按模型配额
+
+- 动机：多副本/批处理/前缀缓存都落地后，服务缺「可观测」与「可隔离」——出问题
+  只能看日志，多模型共用进程时一个模型能把全局闸门吃满。
+- `cloumi_infer/metrics.py`：进程内线程安全计数，按模型分桶（不用 prometheus_client，
+  单进程服务零依赖，`GET /metrics` 直接吐 JSON 供采集）。
+  - 计数：`requests_total / rejected_queue / rejected_quota / errors_total /
+    generations / streams / queue_waits`；
+  - 累加量：`queue_wait_ms / ttft_ms / latency_ms / tokens_out_total /
+    tokens_prompt_total`，快照里额外给均值与 `tokens_per_s`。
+  - 语义：`requests_total` 在通过参数校验后计数（含随后 429）；`queue_wait_ms`
+    是「拿到闸门位 → 真正开始前向」的串行锁等待，能直接看出排队恶化。
+- 埋点位置：`_generate_sync`（非流式串行）、`_stream_worker`（流式，含客户端
+  断开后仍记一次）、批处理分支（submit 前记排队、future 完成后记生成），异常路径
+  统一 `errors_total += 1`；`_release(entry)` 保证闸门位与配额**成对**释放。
+- 配额：`Quota` 每模型一把独立 `BoundedSemaphore`，`serve --model-quota NAME=N`
+  （可重复，`0`/未配置 = 不限）。获取顺序是「先配额、后全局闸门」，配额失败不会
+  占闸门位；429 按原因分别计入 `rejected_quota` / `rejected_queue`。
+- `/metrics` 输出：`uptime_s`、按模型的指标 + `replicas / quota / prefix_cache /
+  last_batch_stats`、`gate.quotas`、`batch.stats`、全局 `totals`；`/healthz` 的
+  模型条目也补了 `quota` 字段。
+- 验证：`tests/test_metrics.py` 6 项（初始零值/非流式计数/流式计数/排队 429 归因/
+  配额隔离且不泄漏闸门位/跨模型 totals 聚合）；全量 **156 passed, 4 skipped**（160 项）。
+- 限制（显式）：指标是进程内的，多进程/多机部署需要各自抓取后再聚合；无直方图，
+  P99 需在采集侧按时间序列估算。
+- 下一步：多进程 / 多机网关（ReplicaPool 的路由语义可直接上提到网关层）。
+
 ## WSL + AMD 显卡实测（2026-11-21）
 
 目标：在 Windows 主机（torch 2.4.1+cpu、无 HIP SDK）之外，用 WSL2 的 DXG 直通
