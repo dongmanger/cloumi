@@ -153,12 +153,17 @@ cloumi-infer export-c --ckpt checkpoints/text_model.pt --out helix_model_data.h 
 cloumi-infer deploy   --header helix_model_data.h --target g:\Cloumi\Cloumi-Text-Helix
 ```
 
-- 内核在 `cloumi_infer/backend_c/helix_inference.h`，版本 `HELIX_KERNEL_VERSION "1.1.0"`，
+- 内核在 `cloumi_infer/backend_c/helix_inference.h`，版本 `HELIX_KERNEL_VERSION "1.2.0"`，
   来源与哈希记录在 `MANIFEST.json`；`verify_kernel()` 会在导出/部署前校验本地内核未被篡改。
+- 覆盖 Helix 主骨干与全部附属结构：GQA / 低秩或全秩 Q / MLA 潜向量 / RouteGate /
+  FrozenState / RoPE / 窗口注意力 / **Hadamard 通道混合 / MoE(+PFC) / RWKV-CM /
+  Engram n-gram 记忆 / EarlyRise 早退头**。附属权重固定 INT8 per-tensor。
+- 早退在 C 端与 PyTorch 一致——仍跑满全部层，只把采样来源切到早退层 logits；
+  默认关闭，需 `setEarlyThreshold(x)` 开启。
 - 导出的 header 带 `HELIX_MODEL_SIGNATURE` 与 `HELIX_KERNEL_VERSION`，部署时会比对。
 - `deploy` 遇到目标已存在**不同**模型 header 时默认拒绝（返回码 3，加 `--force` 才覆盖并留 `.bak`）；
   目标侧内核不同默认保留，只有 `--update-kernel` 才备份覆盖。
-- 不支持的推理结构（MLA / MoE / EarlyRise / Engram / Hadamard / 旧版 QKV 联合低秩）会**明确报错**，
+- 尚未落地的结构（memory / MSM / neuromod、旧版 QKV 联合低秩）会**明确报错**，
   不会静默导出错误权重。
 
 ## 与 Nucleus 的行为差异（有意）

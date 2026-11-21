@@ -9,7 +9,7 @@
 // 本副本仅新增本注释段与 HELIX_KERNEL_VERSION 宏，其余与上游保持一致。
 // 修改内核后必须同步更新 backend_c/MANIFEST.json，否则 deploy 会拒绝部署。
 // ============================================================
-#define HELIX_KERNEL_VERSION "1.1.0"
+#define HELIX_KERNEL_VERSION "1.2.0"
 
 // ============================================================
 // Helix 推理内核（C++）—— Nucleus 自研骨干的边缘部署算子
@@ -133,6 +133,47 @@ static inline float helix_half2float(uint16_t h) {
 #define HELIX_SOS_TOKEN 2
 #define HELIX_EOS_TOKEN 3
 
+// ---- 附属结构开关默认值（导出的 helix_model_data.h 会显式定义；这里兜底旧 header）----
+#ifndef HELIX_KV_MODE
+#define HELIX_KV_MODE 0        // 0=kv_proj 联合投影，1=MLA 潜向量
+#endif
+#ifndef HELIX_KV_RANK
+#define HELIX_KV_RANK 0
+#endif
+#ifndef HELIX_USE_HADAMARD
+#define HELIX_USE_HADAMARD 0
+#endif
+#ifndef HELIX_USE_MOE
+#define HELIX_USE_MOE 0
+#endif
+#ifndef HELIX_MOE_EXPERTS
+#define HELIX_MOE_EXPERTS 1
+#endif
+#ifndef HELIX_MOE_TOP_K
+#define HELIX_MOE_TOP_K 1
+#endif
+#ifndef HELIX_MOE_HIDDEN
+#define HELIX_MOE_HIDDEN 1
+#endif
+#ifndef HELIX_USE_PFC
+#define HELIX_USE_PFC 0
+#endif
+#ifndef HELIX_USE_RWKV_CM
+#define HELIX_USE_RWKV_CM 0
+#endif
+#ifndef HELIX_USE_ENGRAM
+#define HELIX_USE_ENGRAM 0
+#endif
+#ifndef HELIX_ENGRAM_SLOTS
+#define HELIX_ENGRAM_SLOTS 1
+#endif
+#ifndef HELIX_ENGRAM_NGRAM
+#define HELIX_ENGRAM_NGRAM 2
+#endif
+#ifndef HELIX_EARLY_EXITS
+#define HELIX_EARLY_EXITS 0
+#endif
+
 // top-k 采样上限（与 transformer_inference.h 的 MAX_TOP_K 对齐）
 #define HELIX_MAX_TOP_K 64
 
@@ -221,6 +262,38 @@ private:
   float *attn_out;     // [D_INNER]             窗口注意力输出
   float *attn_scores;  // [WINDOW]              注意力分数
   float *logits_buf;   // [VOCAB]     输出 logits
+
+#if HELIX_KV_MODE
+  float *kv_lat;       // [KV_RANK]   MLA 的 K/V 共享潜向量
+#endif
+#if HELIX_USE_MOE
+  float *moe_router;   // [EXPERTS]   router logits（含 PFC 偏置）
+  float *moe_h;        // [MOE_HIDDEN] 专家隐层
+  float *moe_acc;      // [D_INNER]   专家输出累加
+  float *moe_pick;     // [TOP_K]     top-k 权重
+  uint16_t *moe_idx;   // [TOP_K]     top-k 专家下标
+#if HELIX_USE_PFC
+  float *pfc_sum;      // [D_INNER]   慢门控累积和（与 PyTorch step 同口径：全层共享）
+  float *pfc_mean;     // [D_INNER]   累积均值
+  float *pfc_logits;   // [EXPERTS]   专家偏置
+  uint32_t pfc_n;      // 累积步数
+#endif
+#endif
+#if HELIX_USE_RWKV_CM
+  float *cm_rb;        // [D_INNER]
+  float *cm_kb;        // [D_INNER]
+  float *cm_vb;        // [D_INNER]
+#endif
+#if HELIX_USE_ENGRAM
+  uint16_t *engram_hist;   // [NGRAM] 最近 token（hist[0]=上一步）
+  uint32_t engram_len;     // 有效历史长度
+#endif
+#if HELIX_EARLY_EXITS > 0
+  float *exit_logits;      // [VOCAB] 早退层 logits
+  bool   exit_ready;       // 本步是否命中早退层
+  float  early_threshold;  // <=0 关闭早退判定
+  uint16_t exit_layer;     // 命中的层索引（0-based）
+#endif
 
   uint32_t seq_len;    // 当前已处理 token 数（窗口注意力用）
 
@@ -348,6 +421,50 @@ private:
     }
   }
 
+  // ---- 附属权重固定 INT8 per-tensor 的矩阵乘（与主干 bits 无关）----
+#if HELIX_WEIGHT_BITS == 4
+  void matVecI8(const int8_t *W, const float *x, float *y,
+                uint32_t rows, uint32_t cols, float scale) {
+    for (uint32_t i = 0; i < rows; i++) {
+      float sum = 0.0f;
+      const int8_t *row = &W[i * cols];
+      for (uint32_t j = 0; j < cols; j++) {
+        sum += (float)(int8_t)pgm_read_byte(&row[j]) * x[j];
+      }
+      y[i] = sum * scale;
+    }
+  }
+#else
+  void matVecI8(const int8_t *W, const float *x, float *y,
+                uint32_t rows, uint32_t cols, float scale) {
+    matVec(W, x, y, rows, cols, scale);
+  }
+#endif
+  #define HX_MATVEC_I8(W, X, Y, R, C, SCALE) matVecI8(W, X, Y, R, C, SCALE)
+
+  // Walsh-Hadamard 变换（Sylvester，n 必须是 2 的幂；归一化 1/sqrt(n)）
+  void wht(float *x, uint32_t n) {
+    for (uint32_t k = 1; k < n; k <<= 1) {
+      for (uint32_t i = 0; i < n; i += (k << 1)) {
+        for (uint32_t j = 0; j < k; j++) {
+          float a = x[i + j], b = x[i + j + k];
+          x[i + j] = a + b;
+          x[i + j + k] = a - b;
+        }
+      }
+    }
+    float inv = 1.0f / sqrtf((float)n);
+    for (uint32_t i = 0; i < n; i++) x[i] *= inv;
+  }
+
+  // Hadamard 通道混合：y = H @ (d ⊙ (H @ x))，与 HadamardMix.forward 一致
+  void hadamardMix(const float *x, const float *d, float *y, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) y[i] = x[i];
+    wht(y, n);
+    for (uint32_t i = 0; i < n; i++) y[i] *= d[i];
+    wht(y, n);
+  }
+
   // FrozenState：把 SSM 递推状态按对称逐张量量化到 bits 位（与 backend.fake_quantize 一致）。
   // 训练端在分块 scan 的块间递推后量化校准；串行推理端每步量化（MCU 上状态常驻低精度，
   // 省状态访存带宽）。bits>=32 时退化为恒等。
@@ -458,8 +575,18 @@ private:
 #endif
 
     // 2) K/V 投影：kv_proj -> [2*KH*hd]，前半 K、后半 V（与 PyTorch unbind(2) 一致）
+#if HELIX_KV_MODE
+    // MLA：k/v 共享潜向量 lat = kv_down(x)，再分别 k_up / v_up 展开
+    HX_MATVEC(helix_kv_down_w[layer], x_in, kv_lat,
+              HELIX_KV_RANK, D, helix_kv_down_scale[layer]);
+    HX_MATVEC(helix_k_up_w[layer], kv_lat, attn_kv,
+              KH * hd, HELIX_KV_RANK, helix_k_up_scale[layer]);
+    HX_MATVEC(helix_v_up_w[layer], kv_lat, &attn_kv[KH * hd],
+              KH * hd, HELIX_KV_RANK, helix_v_up_scale[layer]);
+#else
     HX_MATVEC(helix_kv_proj_w[layer], x_in, attn_kv,
            2 * KH * hd, D, helix_kv_proj_scale[layer]);
+#endif
 
     // 2.5) RoPE：q/k 按当前绝对位置 seq_len 旋转（与 PyTorch _window_attn_step 一致）。
     //        k 旋转后写入 cache，故 q_pos · k_slot 只依赖相对位置。
@@ -537,6 +664,141 @@ private:
     }
   }
 
+  // GELU（erf 精确版，与 PyTorch F.gelu 默认一致）
+  float gelu(float x) { return 0.5f * x * (1.0f + erff(x * 0.70710678f)); }
+
+#if HELIX_USE_MOE
+  // MoE 稀疏专家通道混合（+ PFC 前额叶慢门控偏置），与 MoEFFN.step 路径一致：
+  //   logits = router(x) [+ W_pfc·mean(out)]
+  //   top-k -> softmax 权重 -> 逐专家 h = gelu(x@w1[e])，y += (h@w2[e])*gate
+  // 专家权重固定 INT8 per-tensor（w1/w2 导出时已转成 [out][in]）。
+  void moeFFN(uint32_t layer, const float *x, float *y) {
+    const uint32_t D = HELIX_D_INNER;
+    const uint32_t EX = HELIX_MOE_EXPERTS;
+    uint32_t K = HELIX_MOE_TOP_K;
+    if (K > EX) K = EX;
+
+    HX_MATVEC_I8(helix_moe_router_w[layer], x, moe_router,
+                 EX, D, helix_moe_router_scale[layer]);
+
+#if HELIX_USE_PFC
+    // 慢状态 = out 的因果累积均值；pfc_sum/pfc_n 全层共享（与 PyTorch cache 同键一致）
+    pfc_n += 1;
+    for (uint32_t d = 0; d < D; d++) pfc_sum[d] += x[d];
+    {
+      float inv = 1.0f / (float)pfc_n;
+      for (uint32_t d = 0; d < D; d++) pfc_mean[d] = pfc_sum[d] * inv;
+    }
+    HX_MATVEC_I8(helix_pfc_w[layer], pfc_mean, pfc_logits,
+                 EX, D, helix_pfc_scale[layer]);
+    for (uint32_t e = 0; e < EX; e++) moe_router[e] += pfc_logits[e];
+#endif
+
+    // top-k 选择（EX 很小，朴素选择；顺序不影响结果）
+    for (uint32_t k = 0; k < K; k++) {
+      uint32_t best = 0;
+      float best_v = -1e30f;
+      for (uint32_t e = 0; e < EX; e++) {
+        bool used = false;
+        for (uint32_t j = 0; j < k; j++) {
+          if (moe_idx[j] == e) { used = true; break; }
+        }
+        if (used) continue;
+        if (moe_router[e] > best_v) { best_v = moe_router[e]; best = e; }
+      }
+      moe_idx[k] = (uint16_t)best;
+      moe_pick[k] = best_v;
+    }
+    softmax(moe_pick, K);
+
+    for (uint32_t d = 0; d < D; d++) moe_acc[d] = 0.0f;
+    for (uint32_t k = 0; k < K; k++) {
+      uint32_t e = moe_idx[k];
+      HX_MATVEC_I8(helix_moe_w1_w[layer][e], x, moe_h,
+                   HELIX_MOE_HIDDEN, D, helix_moe_w1_scale[layer][e]);
+      for (uint32_t h = 0; h < HELIX_MOE_HIDDEN; h++) moe_h[h] = gelu(moe_h[h]);
+      HX_MATVEC_I8(helix_moe_w2_w[layer][e], moe_h, y,
+                   D, HELIX_MOE_HIDDEN, helix_moe_w2_scale[layer][e]);
+      for (uint32_t d = 0; d < D; d++) moe_acc[d] += y[d] * moe_pick[k];
+    }
+    for (uint32_t d = 0; d < D; d++) y[d] = moe_acc[d];
+  }
+#endif
+
+#if HELIX_USE_RWKV_CM
+  // RWKV-CM 通道混合：out = sigmoid(r) ⊙ (v ⊙ relu(k)²)
+  void cmMix(uint32_t layer, const float *x, float *y) {
+    const uint32_t D = HELIX_D_INNER;
+    HX_MATVEC_I8(helix_cm_r_w[layer], x, cm_rb, D, D, helix_cm_r_scale[layer]);
+    HX_MATVEC_I8(helix_cm_k_w[layer], x, cm_kb, D, D, helix_cm_k_scale[layer]);
+    HX_MATVEC_I8(helix_cm_v_w[layer], x, cm_vb, D, D, helix_cm_v_scale[layer]);
+    for (uint32_t d = 0; d < D; d++) {
+      float kk = cm_kb[d] > 0.0f ? cm_kb[d] : 0.0f;
+      y[d] = sigmoid(cm_rb[d]) * (cm_vb[d] * kk * kk);
+    }
+  }
+#endif
+
+#if HELIX_USE_ENGRAM
+  // Engram 哈希 n-gram 查表：x += table[hash(tok, 前 NGRAM-1 个 token)]
+  // 哈希与 helix.py _ngram_slots 一致：slot = tok % S；slot = (slot*131+prev) % S
+  void engramAdd(uint32_t token) {
+    const uint32_t S = HELIX_ENGRAM_SLOTS;
+    const uint32_t E = HELIX_EMBED;
+    uint32_t slot = token % S;
+    for (uint32_t k = 1; k < HELIX_ENGRAM_NGRAM; k++) {
+      uint32_t prev = (k <= engram_len) ? (uint32_t)engram_hist[k - 1] : 0u;
+      slot = (slot * 131u + prev) % S;
+    }
+    const int8_t *row = &helix_engram_table[slot * E];
+    float sc = helix_engram_scale[slot];
+    for (uint32_t i = 0; i < E; i++) {
+      x_buf[i] += (float)(int8_t)pgm_read_byte(&row[i]) * sc;
+    }
+    // 更新历史：hist[k-1] = 距当前 k 步前的 token
+    for (uint32_t k = HELIX_ENGRAM_NGRAM - 1; k > 0; k--) {
+      engram_hist[k] = engram_hist[k - 1];
+    }
+    engram_hist[0] = (uint16_t)token;
+    if (engram_len < HELIX_ENGRAM_NGRAM - 1) engram_len++;
+  }
+#endif
+
+#if HELIX_EARLY_EXITS > 0
+  // EarlyRise 早退头：层后算轻量出词 logits，置信度达标则 latch 为出词来源。
+  // 与 PyTorch step_with_exits 一致：仍跑满全部层，只改变采样所用 logits；
+  // 多个早退层按层序取「第一个达标者」。阈值<=0 关闭（默认）。
+  void earlyMaybe(uint32_t layer) {
+    if (early_threshold <= 0.0f || exit_ready) return;
+    for (uint32_t i = 0; i < HELIX_EARLY_EXITS; i++) {
+      if (helix_early_layer[i] != layer) continue;
+      // 早退头输入 = ln_final(h)（h 为该层残差后的隐藏状态）
+      layerNorm(x_buf, helix_ln_final_w, helix_ln_final_b, ln_out, HELIX_EMBED);
+      for (uint32_t v = 0; v < HELIX_VOCAB; v++) {
+        const int8_t *row = &helix_early_head_w[i][v * HELIX_EMBED];
+        float sum = 0.0f;
+        for (uint32_t j = 0; j < HELIX_EMBED; j++) {
+          sum += (float)(int8_t)pgm_read_byte(&row[j]) * ln_out[j];
+        }
+        exit_logits[v] = sum * helix_early_head_scale[i];
+      }
+      // 置信度：mask PAD/UNK/SOS 后 softmax 的最大概率（不除温度，与训练一致）
+      float max_v = -1e30f;
+      for (uint32_t v = 3; v < HELIX_VOCAB; v++) {
+        if (exit_logits[v] > max_v) max_v = exit_logits[v];
+      }
+      float sum = 0.0f;
+      for (uint32_t v = 3; v < HELIX_VOCAB; v++) sum += expf(exit_logits[v] - max_v);
+      float conf = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+      if (conf >= early_threshold) {
+        exit_ready = true;
+        exit_layer = (uint16_t)layer;
+      }
+      return;
+    }
+  }
+#endif
+
   // 单层 Helix 块：LN -> in_proj -> (SSM + 窗口注意力) -> 门控融合 -> out_proj -> 残差
   void helixLayer(uint32_t layer) {
     const uint32_t E = HELIX_EMBED;
@@ -545,11 +807,16 @@ private:
     // ---- Pre-LN ----
     layerNorm(x_buf, helix_ln_w[layer], helix_ln_b[layer], ln_out, E);
 
-    // ---- in_proj -> [x_in | z] ----
+    // ---- in_proj -> [x_in | z]（Hadamard 时改为两次 WHT 通道混合）----
+#if HELIX_USE_HADAMARD
+    hadamardMix(ln_out, helix_mix_x_d[layer], x_in, E);
+    hadamardMix(ln_out, helix_mix_z_d[layer], z_buf, E);
+#else
     HX_MATVEC(helix_in_proj_w[layer], ln_out, xz_proj,
            2 * D, E, helix_in_proj_scale[layer]);
     memcpy(x_in, xz_proj, D * sizeof(float));
     memcpy(z_buf, &xz_proj[D], D * sizeof(float));
+#endif
 
     // ---- 全局 SSM + 局部窗口注意力 ----
     ssmStep(layer, x_in, ssm_y);
@@ -583,9 +850,21 @@ private:
     }
 #endif
 
-    // ---- out_proj：D_INNER -> EMBED ----
-    HX_MATVEC(helix_out_proj_w[layer], xz_proj, attn_out,
+    // ---- 通道混合：Hadamard 替代 out_proj；MoE / RWKV-CM 之后仍过 out_proj ----
+#if HELIX_USE_HADAMARD
+    hadamardMix(xz_proj, helix_out_mix_d[layer], attn_out, E);
+#else
+#if HELIX_USE_MOE
+    moeFFN(layer, xz_proj, attn_out);
+#elif HELIX_USE_RWKV_CM
+    cmMix(layer, xz_proj, attn_out);
+#else
+    memcpy(attn_out, xz_proj, D * sizeof(float));
+#endif
+    HX_MATVEC(helix_out_proj_w[layer], attn_out, z_buf,
            E, D, helix_out_proj_scale[layer]);
+    memcpy(attn_out, z_buf, E * sizeof(float));
+#endif
 
     // ---- 残差连接 ----
     for (uint32_t e = 0; e < E; e++) x_buf[e] += attn_out[e];
@@ -617,7 +896,18 @@ public:
       x_buf[i] = (float)(int8_t)pgm_read_byte(&emb[i]) * helix_tok_emb_scale;
     }
 #endif
-    for (uint32_t l = 0; l < HELIX_LAYERS; l++) helixLayer(l);
+#if HELIX_EARLY_EXITS > 0
+    exit_ready = false;   // 每个新 token 重新判定（早退状态只属于"上一个 token"）
+#endif
+#if HELIX_USE_ENGRAM
+    engramAdd(token);     // Engram 记忆加在层循环前的残差流上（与 PyTorch 一致）
+#endif
+    for (uint32_t l = 0; l < HELIX_LAYERS; l++) {
+      helixLayer(l);
+#if HELIX_EARLY_EXITS > 0
+      earlyMaybe(l);      // 早退只记录出词 logits，不省层计算
+#endif
+    }
     // Final LayerNorm（就地）
     layerNorm(x_buf, helix_ln_final_w, helix_ln_final_b, x_buf, E);
     seq_len++;   // 处理完一个 token，位置索引递增（窗口注意力用）
@@ -663,7 +953,13 @@ public:
                      temp_start(1.0f), temp_end(0.3f), anneal_enabled(false),
                      top_k(40), max_gen_tokens(16),
                      rep_penalty(1.5f), min_p(0.05f), ban_leading_punct(true),
-                     gen_hist_len(0) {}
+                     gen_hist_len(0) {
+#if HELIX_EARLY_EXITS > 0
+    early_threshold = -1.0f;   // 默认关闭早退；宿主可 setEarlyThreshold() 开启
+    exit_ready = false;
+    exit_layer = 0;
+#endif
+  }
 
   // 实时设置推理温度（退火关闭时生效）；设 0 进入贪心解码（argmax）
   void setTemperature(float t) {
@@ -756,12 +1052,58 @@ public:
     attn_scores = (float*)mem.alloc(HELIX_WINDOW * sizeof(float));
     logits_buf  = (float*)mem.alloc(HELIX_VOCAB * sizeof(float));
 
+#if HELIX_KV_MODE
+    kv_lat      = (float*)mem.alloc(HELIX_KV_RANK * sizeof(float));
+#endif
+#if HELIX_USE_MOE
+    moe_router  = (float*)mem.alloc(HELIX_MOE_EXPERTS * sizeof(float));
+    moe_h       = (float*)mem.alloc(HELIX_MOE_HIDDEN * sizeof(float));
+    moe_acc     = (float*)mem.alloc(HELIX_D_INNER * sizeof(float));
+    moe_pick    = (float*)mem.alloc(HELIX_MOE_TOP_K * sizeof(float));
+    moe_idx     = (uint16_t*)mem.alloc(HELIX_MOE_TOP_K * sizeof(uint16_t));
+#if HELIX_USE_PFC
+    pfc_sum     = (float*)mem.alloc(HELIX_D_INNER * sizeof(float));
+    pfc_mean    = (float*)mem.alloc(HELIX_D_INNER * sizeof(float));
+    pfc_logits  = (float*)mem.alloc(HELIX_MOE_EXPERTS * sizeof(float));
+#endif
+#endif
+#if HELIX_USE_RWKV_CM
+    cm_rb       = (float*)mem.alloc(HELIX_D_INNER * sizeof(float));
+    cm_kb       = (float*)mem.alloc(HELIX_D_INNER * sizeof(float));
+    cm_vb       = (float*)mem.alloc(HELIX_D_INNER * sizeof(float));
+#endif
+#if HELIX_USE_ENGRAM
+    engram_hist = (uint16_t*)mem.alloc(HELIX_ENGRAM_NGRAM * sizeof(uint16_t));
+#endif
+#if HELIX_EARLY_EXITS > 0
+    exit_logits = (float*)mem.alloc(HELIX_VOCAB * sizeof(float));
+#endif
+
     if (!ssm_state || !k_cache || !v_cache || !a_decay || !x_buf ||
         !ln_out || !x_in || !z_buf || !xz_proj || !ssm_xz || !dt_buf ||
         !ssm_y || !attn_down || !attn_q || !attn_kv || !attn_out ||
         !attn_scores || !logits_buf) {
       return false;
     }
+    // 附属结构缓冲的空指针检查（结构开启时才分配，OOM 必须显式失败）
+#if HELIX_KV_MODE
+    if (!kv_lat) return false;
+#endif
+#if HELIX_USE_MOE
+    if (!moe_router || !moe_h || !moe_acc || !moe_pick || !moe_idx) return false;
+#if HELIX_USE_PFC
+    if (!pfc_sum || !pfc_mean || !pfc_logits) return false;
+#endif
+#endif
+#if HELIX_USE_RWKV_CM
+    if (!cm_rb || !cm_kb || !cm_vb) return false;
+#endif
+#if HELIX_USE_ENGRAM
+    if (!engram_hist) return false;
+#endif
+#if HELIX_EARLY_EXITS > 0
+    if (!exit_logits) return false;
+#endif
 
     // 预计算每层每通道的衰减标量 a[d] = -exp(A_log[group[d]])，group[d] = d·S//D
     for (uint32_t l = 0; l < HELIX_LAYERS; l++) {
@@ -781,6 +1123,27 @@ public:
     memset(v_cache,   0, HELIX_LAYERS * HELIX_KV_HEADS * HELIX_WINDOW * HELIX_HEAD_DIM * sizeof(float));
     seq_len = 0;
     gen_hist_len = 0;
+#if HELIX_USE_MOE && HELIX_USE_PFC
+    memset(pfc_sum, 0, HELIX_D_INNER * sizeof(float));
+    pfc_n = 0;
+#endif
+#if HELIX_USE_ENGRAM
+    memset(engram_hist, 0, HELIX_ENGRAM_NGRAM * sizeof(uint16_t));
+    engram_len = 0;
+#endif
+#if HELIX_EARLY_EXITS > 0
+    exit_ready = false;
+    exit_layer = 0;
+#endif
+  }
+
+  // 早退阈值（<=0 关闭）。PyTorch 的 early_rise 仍跑满全部层，只改变出词 head。
+  void setEarlyThreshold(float th) {
+#if HELIX_EARLY_EXITS > 0
+    early_threshold = th;
+#else
+    (void)th;
+#endif
   }
 
   uint32_t memoryUsed() const { return mem.used(); }
@@ -824,6 +1187,18 @@ public:
 
   // 采样下一个 token（禁开头标点 + 重复惩罚 + 贪心/min-p 采样，温度在此处生效）
   uint32_t sampleToken(float temperature) {
+#if HELIX_EARLY_EXITS > 0
+    // EarlyRise 命中：直接用早退层 logits 取置信度最高的 token（贪心，不除温度）。
+    // 与 decode.early_rise_stream 一致：只 mask PAD/UNK/SOS，EOS 放行。
+    if (exit_ready) {
+      uint32_t best = HELIX_EOS_TOKEN;
+      float best_v = -1e30f;
+      for (uint32_t i = 3; i < HELIX_VOCAB; i++) {
+        if (exit_logits[i] > best_v) { best_v = exit_logits[i]; best = i; }
+      }
+      return best;
+    }
+#endif
     projectToVocab();
     bool greedy = temperature <= 0.0f;   // 温度<=0 走贪心 argmax（对齐电脑端）
     float temp = greedy ? 1.0f : (temperature > 0.01f ? temperature : 0.01f);

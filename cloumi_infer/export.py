@@ -87,6 +87,16 @@ def _float_array_2d(name, data, fmt="%.9g") -> str:
     return "\n".join(lines)
 
 
+def _float_array_1d(name, data, fmt="%.9g", per_line=8) -> str:
+    arr = np.asarray(data, dtype=np.float32).reshape(-1)
+    lines = [f"static const float {name}[{arr.size}] = {{"]
+    for i in range(0, arr.size, per_line):
+        row = ", ".join(_c_float(v, fmt) for v in arr[i:i + per_line])
+        lines.append("  " + row + ",")
+    lines.append("};")
+    return "\n".join(lines)
+
+
 def emit_vocab_table(vocab_path: str, V: int, lines: list) -> None:
     """idx2char 词表 -> UTF-8 字节表 + 偏移表。"""
     with open(vocab_path, encoding="utf-8") as f:
@@ -142,6 +152,26 @@ def emit_rope_table(meta: dict, lines: list) -> None:
 
 # ---------------------------------------------------------------- 量化
 
+def _is_aux_int8(key: str) -> bool:
+    """附属结构（MoE 专家 / PFC / RWKV-CM / Engram 表 / 早退头）固定 INT8 per-tensor。
+
+    这些权重多为 3D 或查表结构，INT4 per-channel 的打包方式不适用；
+    而且它们本身占比较小，INT8 的精度收益更重要。
+    """
+    return (key == "engram.table" or key.startswith("early_heads.")
+            or ".moe." in key or ".pfc." in key or ".cm_" in key)
+
+
+def _quantize_rows(v: np.ndarray) -> tuple:
+    """逐行（每行一个 scale）INT8 对称量化，用于 Engram 查表。"""
+    v = np.asarray(v, dtype=np.float32)
+    qmax = 127.0
+    scale = np.max(np.abs(v), axis=1) / qmax
+    scale = np.where(scale > 0, scale, 1.0).astype(np.float32)
+    qi = np.clip(np.round(v / scale[:, None]), -127, 127).astype(np.int8)
+    return qi, scale
+
+
 def quantize_state_dict(sd: dict, bits: int = 8,
                         fp16_head: bool = False) -> tuple:
     """返回 (q_weights, scales)。q_weights 已是可写 C 的 numpy 数组。"""
@@ -158,12 +188,38 @@ def quantize_state_dict(sd: dict, bits: int = 8,
             q[k] = v.astype(np.float32)
             continue
 
+        # Hadamard 的对角缩放参数很小，保留 float 以贴合训练数值
+        if k.endswith("mix_x.d") or k.endswith("mix_z.d") or k.endswith("out_mix.d"):
+            q[k] = v.astype(np.float32)
+            continue
+
+        # MoE 专家：[E, in, out] -> [E, out, in]，逐专家 per-tensor 量化
+        if k.endswith("moe.w1") or k.endswith("moe.w2"):
+            v = np.ascontiguousarray(np.transpose(v, (0, 2, 1)))
+            qi = np.empty(v.shape, dtype=np.int8)
+            sc = np.empty(v.shape[0], dtype=np.float32)
+            for e in range(v.shape[0]):
+                qi[e], sc[e] = quantize_tensor(v[e])
+            q[k], scales[k] = qi, sc
+            continue
+
+        # Engram 表：逐 slot（行）量化，减少共享 scale 的记忆失真
+        if k == "engram.table":
+            q[k], scales[k] = _quantize_rows(v)
+            continue
+
         if ("ln" in k or k.startswith("ln_final.")) and (k.endswith(".weight") or k.endswith(".bias")):
             q[k] = np.clip(np.round(v * 256), -32768, 32767).astype(np.int16)
             continue
 
         if k.endswith(".bias"):
             q[k] = np.clip(np.round(v * 1024), -2147483648, 2147483647).astype(np.int32)
+            continue
+
+        if _is_aux_int8(k):
+            qi, scale = quantize_tensor(v)
+            q[k] = qi.astype(np.int8)
+            scales[k] = float(scale)
             continue
 
         if bits == 4:
@@ -184,9 +240,10 @@ def _dim(sd: dict, key: str, idx: int) -> int:
 
 
 def detect_structure(sd: dict) -> dict:
-    """从 state_dict 推断 Q/KV 拆分方式。"""
+    """从 state_dict 推断主骨干与附属结构的真实形态（以权重为准）。"""
     l0 = "layers.0."
-    d_inner = _dim(sd, l0 + "in_proj.weight", 0) // 2
+    d_inner = _dim(sd, l0 + "in_proj.weight", 0) // 2 if l0 + "in_proj.weight" in sd else \
+        _dim(sd, l0 + "mix_x.d", 0)
 
     if l0 + "q_proj.weight" in sd:
         q_mode, q_rank = "proj", 0
@@ -200,23 +257,60 @@ def detect_structure(sd: dict) -> dict:
         raise NotImplementedError("无法识别 Q 投影结构（缺少 q_proj / q_down）")
 
     if l0 + "kv_down.weight" in sd:
-        raise NotImplementedError("MLA（kv_down/k_up/v_up）推理端尚未落地，暂不支持导出。")
-    if l0 + "kv_proj.weight" not in sd:
-        raise NotImplementedError("无法识别 K/V 投影结构（缺少 kv_proj）")
-    return {"q_mode": q_mode, "q_rank": q_rank}
+        kv_mode, kv_rank = "mla", _dim(sd, l0 + "kv_down.weight", 0)
+        if l0 + "k_up.weight" not in sd or l0 + "v_up.weight" not in sd:
+            raise ValueError("MLA 结构缺少 k_up / v_up 权重")
+    elif l0 + "kv_proj.weight" in sd:
+        kv_mode, kv_rank = "proj", 0
+    else:
+        raise NotImplementedError("无法识别 K/V 投影结构（缺少 kv_proj / kv_down）")
+
+    hadamard = l0 + "mix_x.d" in sd
+    if hadamard and (l0 + "in_proj.weight" in sd or l0 + "out_proj.weight" in sd):
+        raise ValueError("Hadamard 通道混合不应与 in_proj / out_proj 同时存在")
+
+    moe = l0 + "moe.router.weight" in sd
+    moe_experts = _dim(sd, l0 + "moe.router.weight", 0) if moe else 0
+    moe_hidden = _dim(sd, l0 + "moe.w1", 2) if moe else 0
+    pfc = l0 + "pfc.proj.weight" in sd
+    rwkv = l0 + "cm_r.weight" in sd
+
+    engram = "engram.table" in sd
+    engram_slots = _dim(sd, "engram.table", 0) if engram else 0
+
+    early = sorted(int(k.split(".")[1]) for k in sd
+                   if k.startswith("early_heads.") and k.endswith(".weight"))
+
+    return {
+        "q_mode": q_mode, "q_rank": q_rank,
+        "kv_mode": kv_mode, "kv_rank": kv_rank,
+        "hadamard": hadamard, "moe": moe,
+        "moe_experts": moe_experts, "moe_hidden": moe_hidden,
+        "pfc": pfc, "rwkv_cm": rwkv,
+        "engram": engram, "engram_slots": engram_slots,
+        "early_layers": early,
+    }
 
 
 def build_meta(sd: dict, cfg: ModelConfig) -> dict:
     """合并 config 与权重形状，冲突以权重为准，返回导出用元数据。"""
     vocab = _dim(sd, "tok_emb.weight", 0)
     embed = _dim(sd, "tok_emb.weight", 1)
+    structure = detect_structure(sd)
+
+    # 权重块数：以每层必有的 ssm.x_proj 计（Hadamard 结构没有 in_proj）
     n_weight_blocks = 0
-    while f"layers.{n_weight_blocks}.in_proj.weight" in sd:
+    while f"layers.{n_weight_blocks}.ssm.x_proj.weight" in sd:
         n_weight_blocks += 1
     if not n_weight_blocks:
-        raise ValueError("state_dict 缺少 layers.0.in_proj.weight")
+        raise ValueError("state_dict 缺少 layers.0.ssm.x_proj.weight")
 
-    d_inner = _dim(sd, "layers.0.in_proj.weight", 0) // 2
+    if structure["hadamard"]:
+        d_inner = embed                      # HadamardMix 要求 d_inner == embed
+    elif "layers.0.in_proj.weight" in sd:
+        d_inner = _dim(sd, "layers.0.in_proj.weight", 0) // 2
+    else:
+        d_inner = _dim(sd, "layers.0.q_proj.weight", 0)
     d_state = (_dim(sd, "layers.0.ssm.x_proj.weight", 0) - d_inner) // 2
     n_scales = _dim(sd, "layers.0.ssm.A_log", 0)
 
@@ -228,27 +322,54 @@ def build_meta(sd: dict, cfg: ModelConfig) -> dict:
         raise ValueError(f"d_inner={d_inner} 不能被 n_heads={n_heads} 整除")
     head_dim = d_inner // n_heads
 
-    structure = detect_structure(sd)
-    kv_out = _dim(sd, "layers.0.kv_proj.weight", 0)
+    # K/V 头数：普通 kv_proj 输出 2*K*D（K/V 拼接），MLA 的 k_up 只输出 K
+    if structure["kv_mode"] == "mla":
+        kv_out = _dim(sd, "layers.0.k_up.weight", 0)
+        kv_mult = 1
+    else:
+        kv_out = _dim(sd, "layers.0.kv_proj.weight", 0)
+        kv_mult = 2
     kv_heads = int(cfg.num_kv_heads)
-    if kv_out != 2 * kv_heads * head_dim:
-        kv_heads = kv_out // (2 * head_dim)
-    if kv_out != 2 * kv_heads * head_dim:
-        raise ValueError(f"kv_proj 输出 {kv_out} 与 kv_heads={kv_heads}, head_dim={head_dim} 不一致")
+    if kv_out != kv_mult * kv_heads * head_dim:
+        kv_heads = kv_out // (kv_mult * head_dim)
+    if kv_out != kv_mult * kv_heads * head_dim:
+        raise ValueError(f"K/V 输出 {kv_out} 与 kv_heads={kv_heads}, head_dim={head_dim} 不一致")
     if n_heads % kv_heads:
         raise ValueError(f"n_heads={n_heads} 不能被 kv_heads={kv_heads} 整除（GQA）")
 
-    # 未支持的开关：明确报错，避免静默导出错误数据
-    if cfg.use_mla:
-        raise NotImplementedError("MLA 推理端尚未落地，暂不支持导出。")
-    if cfg.use_moe or "layers.0.moe.router.weight" in sd:
-        raise NotImplementedError("MoE 推理端尚未落地，暂不支持导出。")
-    if cfg.early_exit_layers or any(k.startswith("early_heads.") for k in sd):
-        raise NotImplementedError("EarlyRise 推理端尚未落地，暂不支持导出。")
-    if cfg.use_engram or "engram.table" in sd:
-        raise NotImplementedError("Engram 推理端尚未落地，暂不支持导出。")
-    if cfg.use_hadamard or "layers.0.mix_x.d" in sd:
-        raise NotImplementedError("Hadamard 通道混合推理端尚未落地，暂不支持导出。")
+    if structure["hadamard"] and d_inner != embed:
+        raise ValueError(f"Hadamard 要求 d_inner==embed，当前 {d_inner}!={embed}")
+    if structure["hadamard"] and (embed & (embed - 1)):
+        raise ValueError(f"Hadamard 要求 embed 为 2 的幂，当前 {embed}")
+    if structure["moe"] and structure["hadamard"]:
+        raise ValueError("MoE 与 Hadamard 通道混合互斥，不能同时导出")
+    if structure["moe"] and structure["moe_experts"] != int(cfg.n_experts):
+        raise ValueError(f"MoE 专家数权重={structure['moe_experts']} 与 config={cfg.n_experts} 不一致")
+
+    # config 声明了附属结构但权重缺失 -> 明确报错，避免静默导出残缺模型
+    if cfg.use_mla and structure["kv_mode"] != "mla":
+        raise ValueError("config.use_mla=True 但权重缺少 kv_down/k_up/v_up")
+    if cfg.use_moe != structure["moe"]:
+        raise ValueError(f"config.use_moe={cfg.use_moe} 与权重（moe.router={'有' if structure['moe'] else '无'}）不一致")
+    if cfg.use_hadamard != structure["hadamard"]:
+        raise ValueError(f"config.use_hadamard={cfg.use_hadamard} 与权重（mix_x.d={'有' if structure['hadamard'] else '无'}）不一致")
+    if cfg.use_engram != structure["engram"]:
+        raise ValueError(f"config.use_engram={cfg.use_engram} 与权重（engram.table={'有' if structure['engram'] else '无'}）不一致")
+    if tuple(int(x) for x in cfg.early_exit_layers) != tuple(structure["early_layers"]):
+        raise ValueError(f"config.early_exit_layers={list(cfg.early_exit_layers)} 与权重早退头 {structure['early_layers']} 不一致")
+    for flag, present, label in (("use_pfc_gate", structure["pfc"], "pfc.proj"),
+                                 ("use_rwkv_cm", structure["rwkv_cm"], "cm_r")):
+        if bool(getattr(cfg, flag)) != bool(present):
+            raise ValueError(f"config.{flag} 与权重 {label} 不一致")
+    if cfg.use_memory or cfg.use_msm or cfg.use_neuromod:
+        raise NotImplementedError(
+            "memory / MSM / neuromod 的 C 端推理尚未落地；请先关闭这些开关再导出。")
+
+    # MoE 专家权重的隐藏维（以 w1 第 2 维为准）
+    moe_hidden = structure["moe_hidden"]
+    if structure["moe"] and moe_hidden != int(d_inner * cfg.moe_ffn_mult):
+        raise ValueError(f"MoE hidden={moe_hidden} 与 d_inner*moe_ffn_mult="
+                         f"{int(d_inner * cfg.moe_ffn_mult)} 不一致")
 
     return {
         "vocab": vocab, "embed": embed, "layers": layers,
@@ -261,6 +382,16 @@ def build_meta(sd: dict, cfg: ModelConfig) -> dict:
         "use_route_gate": bool(cfg.use_route_gate),
         "use_rope": bool(cfg.use_rope), "rope_theta": float(cfg.rope_theta),
         "rope_max": (int(cfg.max_seq) + 64) if cfg.use_rope else 0,
+        # ---- 附属结构 ----
+        "kv_mode": structure["kv_mode"], "kv_rank": structure["kv_rank"],
+        "use_mla": structure["kv_mode"] == "mla",
+        "use_hadamard": structure["hadamard"],
+        "use_moe": structure["moe"], "moe_experts": structure["moe_experts"],
+        "moe_hidden": moe_hidden, "moe_top_k": int(cfg.moe_top_k),
+        "use_pfc": structure["pfc"], "use_rwkv_cm": structure["rwkv_cm"],
+        "use_engram": structure["engram"], "engram_slots": structure["engram_slots"],
+        "engram_gram": 2,
+        "early_layers": structure["early_layers"],
         "signature": cfg.signature(),
         "kernel_version": kernel_info()["version"],
     }
@@ -314,21 +445,44 @@ def generate_header(q: dict, scales: dict, meta: dict, out_path: str,
     lines.append(f"#define HELIX_USE_ROPE {1 if meta['use_rope'] else 0}")
     lines.append(f"#define HELIX_ROPE_MAX {meta['rope_max']}")
     lines.append(f"#define HELIX_FP16_HEAD {1 if fp16_head else 0}")
+    # ---- 附属结构 ----
+    lines.append(f"#define HELIX_KV_MODE {1 if meta['kv_mode'] == 'mla' else 0}")
+    lines.append(f"#define HELIX_KV_RANK {meta['kv_rank']}")
+    lines.append(f"#define HELIX_USE_HADAMARD {1 if meta['use_hadamard'] else 0}")
+    lines.append(f"#define HELIX_USE_MOE {1 if meta['use_moe'] else 0}")
+    if meta["use_moe"]:
+        lines.append(f"#define HELIX_MOE_EXPERTS {meta['moe_experts']}")
+        lines.append(f"#define HELIX_MOE_TOP_K {meta['moe_top_k']}")
+        lines.append(f"#define HELIX_MOE_HIDDEN {meta['moe_hidden']}")
+    lines.append(f"#define HELIX_USE_PFC {1 if meta['use_pfc'] else 0}")
+    lines.append(f"#define HELIX_USE_RWKV_CM {1 if meta['use_rwkv_cm'] else 0}")
+    lines.append(f"#define HELIX_USE_ENGRAM {1 if meta['use_engram'] else 0}")
+    if meta["use_engram"]:
+        lines.append(f"#define HELIX_ENGRAM_SLOTS {meta['engram_slots']}")
+        lines.append(f"#define HELIX_ENGRAM_NGRAM {meta['engram_gram']}")
+    lines.append(f"#define HELIX_EARLY_EXITS {len(meta['early_layers'])}")
+    lines.append("#define HELIX_AUX_BITS 8  // 附属权重（MoE/PFC/CM/Engram/早退头）固定 INT8 per-tensor")
     lines.append("")
 
     if vocab_path and os.path.exists(vocab_path):
         emit_vocab_table(vocab_path, V, lines)
 
     wdtype = "uint8_t" if bits == 4 else "int8_t"
+    per_layer_mats = []
+    if not meta["use_hadamard"]:
+        per_layer_mats.append(("in_proj", "in_proj.weight"))
+    per_layer_mats += [("x_proj", "ssm.x_proj.weight"), ("dt_proj", "ssm.dt_proj.weight")]
     if QR > 0:
-        per_layer_mats = [("in_proj", "in_proj.weight"), ("x_proj", "ssm.x_proj.weight"),
-                          ("dt_proj", "ssm.dt_proj.weight"), ("q_down", "q_down.weight"),
-                          ("q_up", "q_up.weight"), ("kv_proj", "kv_proj.weight"),
-                          ("out_proj", "out_proj.weight")]
+        per_layer_mats += [("q_down", "q_down.weight"), ("q_up", "q_up.weight")]
     else:
-        per_layer_mats = [("in_proj", "in_proj.weight"), ("x_proj", "ssm.x_proj.weight"),
-                          ("dt_proj", "ssm.dt_proj.weight"), ("q_proj", "q_proj.weight"),
-                          ("kv_proj", "kv_proj.weight"), ("out_proj", "out_proj.weight")]
+        per_layer_mats.append(("q_proj", "q_proj.weight"))
+    if meta["kv_mode"] == "mla":
+        per_layer_mats += [("kv_down", "kv_down.weight"),
+                           ("k_up", "k_up.weight"), ("v_up", "v_up.weight")]
+    else:
+        per_layer_mats.append(("kv_proj", "kv_proj.weight"))
+    if not meta["use_hadamard"]:
+        per_layer_mats.append(("out_proj", "out_proj.weight"))
     if meta["use_route_gate"]:
         per_layer_mats.append(("route_gate", "route_gate.gate.weight"))
 
@@ -360,6 +514,46 @@ def generate_header(q: dict, scales: dict, meta: dict, out_path: str,
         emit(f"helix_dt_bias_l{l}", q[p + "ssm.dt_proj.bias"], "int32_t")
         emit(f"helix_ln_w_l{l}", q[p + "ln.weight"], "int16_t")
         emit(f"helix_ln_b_l{l}", q[p + "ln.bias"], "int16_t")
+
+    if meta["use_hadamard"]:
+        lines.append("// Hadamard 通道混合对角缩放（float，不量化；两次 WHT 间乘 d）")
+        for l in range(NWB):
+            p = f"layers.{l}."
+            for mat in ("mix_x", "mix_z", "out_mix"):
+                emit(f"helix_{mat}_d_l{l}", q[p + mat + ".d"], "float")
+        lines.append("")
+
+    EX = meta["moe_experts"] if meta["use_moe"] else 0
+    if meta["use_moe"]:
+        lines.append("// MoE 专家权重（固定 INT8 per-tensor，w1/w2 已转成 [out][in]）")
+        for l in range(NWB):
+            p = f"layers.{l}."
+            emit(f"helix_moe_router_l{l}", q[p + "moe.router.weight"], "int8_t")
+            for e in range(EX):
+                emit(f"helix_moe_w1_l{l}_e{e}", q[p + "moe.w1"][e], "int8_t")
+                emit(f"helix_moe_w2_l{l}_e{e}", q[p + "moe.w2"][e], "int8_t")
+            if meta["use_pfc"]:
+                emit(f"helix_pfc_l{l}", q[p + "pfc.proj.weight"], "int8_t")
+        lines.append("")
+
+    if meta["use_rwkv_cm"]:
+        lines.append("// RWKV-CM 通道混合（sigmoid/relu^2 门控，INT8 per-tensor）")
+        for l in range(NWB):
+            p = f"layers.{l}."
+            for mat in ("cm_r", "cm_k", "cm_v"):
+                emit(f"helix_{mat}_l{l}", q[p + mat + ".weight"], "int8_t")
+        lines.append("")
+
+    if meta["use_engram"]:
+        lines.append("// Engram 哈希 n-gram 记忆表（INT8 per-tensor，行=slot）")
+        emit("helix_engram_table", q["engram.table"], "int8_t")
+        lines.append("")
+
+    if meta["early_layers"]:
+        lines.append("// EarlyRise 早退头（INT8 per-tensor；按层号命名）")
+        for l in meta["early_layers"]:
+            emit(f"helix_early_head_l{l}", q[f"early_heads.{l}.weight"], "int8_t")
+        lines.append("")
 
     lines.append("// SSM 标量参数（float，不量化）")
     a_log = np.stack([q[f"layers.{l % NWB}.ssm.A_log"] for l in range(L)])
@@ -395,6 +589,89 @@ def generate_header(q: dict, scales: dict, meta: dict, out_path: str,
             vals = ", ".join(_c_float(scales[f"layers.{l % NWB}.{rel}"]) for l in range(L))
             lines.append(f"static const float helix_{mat}_scale[HELIX_LAYERS] = {{{vals}}};")
     lines.append("")
+
+    # ---- 附属结构的 scale 与按层指针 ----
+    if meta["use_moe"]:
+        lines.append("// MoE / PFC scale（INT8 per-tensor；w1/w2 每个专家一份）")
+        for l in range(NWB):
+            p = f"layers.{l}."
+            lines.append(f"static const float helix_moe_router_scale_l{l} = "
+                         f"{_c_float(scales[p + 'moe.router.weight'])};")
+            for e in range(EX):
+                lines.append(f"static const float helix_moe_w1_scale_l{l}_e{e} = "
+                             f"{_c_float(scales[p + 'moe.w1'][e])};")
+                lines.append(f"static const float helix_moe_w2_scale_l{l}_e{e} = "
+                             f"{_c_float(scales[p + 'moe.w2'][e])};")
+            if meta["use_pfc"]:
+                lines.append(f"static const float helix_pfc_scale_l{l} = "
+                             f"{_c_float(scales[p + 'pfc.proj.weight'])};")
+        rows = []
+        for l in range(L):
+            b = l % NWB
+            rows.append("{" + ", ".join(f"helix_moe_w1_l{b}_e{e}" for e in range(EX)) + "}")
+        lines.append(f"static const int8_t* const helix_moe_w1_w[HELIX_LAYERS][HELIX_MOE_EXPERTS] = {{\n  "
+                     + ",\n  ".join(rows) + "\n};")
+        rows = []
+        for l in range(L):
+            b = l % NWB
+            rows.append("{" + ", ".join(f"helix_moe_w2_l{b}_e{e}" for e in range(EX)) + "}")
+        lines.append(f"static const int8_t* const helix_moe_w2_w[HELIX_LAYERS][HELIX_MOE_EXPERTS] = {{\n  "
+                     + ",\n  ".join(rows) + "\n};")
+        rows = []
+        for l in range(L):
+            b = l % NWB
+            rows.append("{" + ", ".join(f"helix_moe_w1_scale_l{b}_e{e}" for e in range(EX)) + "}")
+        lines.append(f"static const float helix_moe_w1_scale[HELIX_LAYERS][HELIX_MOE_EXPERTS] = {{\n  "
+                     + ",\n  ".join(rows) + "\n};")
+        rows = []
+        for l in range(L):
+            b = l % NWB
+            rows.append("{" + ", ".join(f"helix_moe_w2_scale_l{b}_e{e}" for e in range(EX)) + "}")
+        lines.append(f"static const float helix_moe_w2_scale[HELIX_LAYERS][HELIX_MOE_EXPERTS] = {{\n  "
+                     + ",\n  ".join(rows) + "\n};")
+        vals = ", ".join(f"helix_moe_router_l{l % NWB}" for l in range(L))
+        lines.append(f"static const int8_t* const helix_moe_router_w[HELIX_LAYERS] = {{{vals}}};")
+        vals = ", ".join(f"helix_moe_router_scale_l{l % NWB}" for l in range(L))
+        lines.append(f"static const float helix_moe_router_scale[HELIX_LAYERS] = {{{vals}}};")
+        if meta["use_pfc"]:
+            vals = ", ".join(f"helix_pfc_l{l % NWB}" for l in range(L))
+            lines.append(f"static const int8_t* const helix_pfc_w[HELIX_LAYERS] = {{{vals}}};")
+            vals = ", ".join(f"helix_pfc_scale_l{l % NWB}" for l in range(L))
+            lines.append(f"static const float helix_pfc_scale[HELIX_LAYERS] = {{{vals}}};")
+        lines.append("")
+
+    if meta["use_rwkv_cm"]:
+        lines.append("// RWKV-CM 按层指针与 scale")
+        for mat in ("cm_r", "cm_k", "cm_v"):
+            vals = ", ".join(f"helix_{mat}_l{l % NWB}" for l in range(L))
+            lines.append(f"static const int8_t* const helix_{mat}_w[HELIX_LAYERS] = {{{vals}}};")
+            vals = ", ".join(_c_float(scales[f"layers.{l % NWB}.{mat}.weight"])
+                             for l in range(L))
+            lines.append(f"static const float helix_{mat}_scale[HELIX_LAYERS] = {{{vals}}};")
+        lines.append("")
+
+    if meta["use_hadamard"]:
+        lines.append("// Hadamard 对角缩放按层指针（float）")
+        for mat in ("mix_x", "mix_z", "out_mix"):
+            vals = ", ".join(f"helix_{mat}_d_l{l % NWB}" for l in range(L))
+            lines.append(f"static const float* const helix_{mat}_d[HELIX_LAYERS] = {{{vals}}};")
+        lines.append("")
+
+    if meta["use_engram"]:
+        lines.append("// Engram 每 slot 的量化 scale")
+        lines.append(_float_array_1d("helix_engram_scale", scales["engram.table"]))
+        lines.append("")
+
+    if meta["early_layers"]:
+        lines.append("// EarlyRise 早退头指针、scale 与层索引（0-based）")
+        vals = ", ".join(f"helix_early_head_l{l}" for l in meta["early_layers"])
+        lines.append(f"static const int8_t* const helix_early_head_w[HELIX_EARLY_EXITS] = {{{vals}}};")
+        vals = ", ".join(_c_float(scales[f"early_heads.{l}.weight"])
+                         for l in meta["early_layers"])
+        lines.append(f"static const float helix_early_head_scale[HELIX_EARLY_EXITS] = {{{vals}}};")
+        vals = ", ".join(str(int(l) - 1) for l in meta["early_layers"])
+        lines.append(f"static const uint16_t helix_early_layer[HELIX_EARLY_EXITS] = {{{vals}}};")
+        lines.append("")
 
     lines.append("// 权重/参数指针数组（按层索引）")
     wptr = "uint8_t" if bits == 4 else "int8_t"

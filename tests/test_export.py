@@ -27,7 +27,7 @@ def _ckpt(tmp_path):
 
 def test_kernel_manifest_matches():
     info = verify_kernel()
-    assert info["version"] == "1.1.0"
+    assert info["version"] == "1.2.0"
     assert info["local_sha256"] == info["local_sha256"].lower()
 
 
@@ -38,7 +38,7 @@ def test_export_header_macros(tmp_path):
 
     text = out.read_text(encoding="utf-8")
     assert '#define HELIX_MODEL_SIGNATURE "' in text
-    assert '#define HELIX_KERNEL_VERSION "1.1.0"' in text
+    assert '#define HELIX_KERNEL_VERSION "1.2.0"' in text
     assert "#define HELIX_VOCAB 260" in text
     assert "#define HELIX_D_INNER 32" in text
     assert "helix_tok_emb[260][32]" in text or "helix_tok_emb[" in text
@@ -63,6 +63,93 @@ def test_export_int4_and_fp16_head(tmp_path):
 
     with pytest.raises(ValueError):
         export_header(str(src), str(tmp_path / "bad.h"), bits=4, fp16_head=True)
+
+
+def _ckpt_full(tmp_path, name, **kw):
+    """构造带附属结构的 checkpoint，并把结构开关写进元数据供 export 校验。"""
+    torch.manual_seed(3)
+    m = HelixLM(vocab_size=260, embed=32, num_layers=2, max_seq=16,
+                dropout=0.0, d_state=8, window=8, n_heads=2, **kw)
+    ckpt = {
+        "state_dict": m.state_dict(),
+        "vocab_size": 260, "embed": 32, "layers": 2, "max_seq": 16,
+        "d_state": 8, "window": 8, "n_heads": 2,
+    }
+    for k, v in kw.items():
+        ckpt[k] = list(v) if isinstance(v, tuple) else v
+    path = tmp_path / name
+    torch.save(ckpt, path)
+    return path
+
+
+def test_export_mla_moe_pfc_engram_early(tmp_path):
+    """MLA + MoE/PFC + Engram + EarlyRise 必须完整导出（不再 NotImplementedError）。"""
+    src = _ckpt_full(tmp_path, "full.pt", use_mla=True, kv_rank=8, kv_heads=1,
+                     use_moe=True, n_experts=2, moe_top_k=1, moe_ffn_mult=2,
+                     use_pfc_gate=True, use_engram=True, engram_slots=16,
+                     early_exit_layers=(1,))
+    out = tmp_path / "full.h"
+    info = export_header(str(src), str(out))
+    text = out.read_text(encoding="utf-8")
+
+    meta = info["meta"]
+    assert meta["use_moe"] and meta["use_mla"] and meta["use_pfc"]
+    assert meta["use_engram"] and meta["early_layers"] == [1]
+
+    assert "#define HELIX_KV_MODE 1" in text
+    assert "#define HELIX_USE_MOE 1" in text
+    assert "#define HELIX_MOE_EXPERTS 2" in text
+    assert "#define HELIX_USE_PFC 1" in text
+    assert "#define HELIX_USE_ENGRAM 1" in text
+    assert "#define HELIX_EARLY_EXITS 1" in text
+    # MLA 的潜向量投影、MoE 专家/门控、Engram 表、早退头
+    assert "helix_kv_down_l0" in text and "helix_k_up_l0" in text
+    assert "helix_moe_w1_w[HELIX_LAYERS][HELIX_MOE_EXPERTS]" in text
+    assert "helix_moe_w1_scale_l0_e0" in text
+    assert "helix_pfc_w[HELIX_LAYERS]" in text
+    assert "helix_engram_table[" in text and "helix_engram_scale[" in text
+    assert "helix_early_head_w[HELIX_EARLY_EXITS]" in text
+    assert "helix_early_layer[HELIX_EARLY_EXITS]" in text
+    # 顶层仍应为 INT8 per-tensor 专家权重
+    assert "#define HELIX_WEIGHT_BITS 8" in text
+
+
+def test_export_hadamard(tmp_path):
+    """Hadamard 结构：无 in_proj/out_proj，导出可学习对角 + 宏。"""
+    src = _ckpt_full(tmp_path, "had.pt", use_hadamard=True)
+    out = tmp_path / "had.h"
+    info = export_header(str(src), str(out))
+    text = out.read_text(encoding="utf-8")
+
+    assert info["meta"]["use_hadamard"]
+    assert "#define HELIX_USE_HADAMARD 1" in text
+    assert "helix_mix_x_d_l0" in text and "helix_out_mix_d_l0" in text
+    assert "static const float helix_mix_x_d" in text
+    # Hadamard 替代 out_proj：不应再导出 dense 投影指针
+    assert "helix_in_proj_w[HELIX_LAYERS]" not in text
+    assert "helix_out_proj_w[HELIX_LAYERS]" not in text
+
+
+def test_export_rwkv_cm(tmp_path):
+    """RWKV-CM 通道混合：导出 r/k/v 三组 INT8 权重。"""
+    src = _ckpt_full(tmp_path, "cm.pt", use_rwkv_cm=True)
+    out = tmp_path / "cm.h"
+    info = export_header(str(src), str(out))
+    text = out.read_text(encoding="utf-8")
+
+    assert info["meta"]["use_rwkv_cm"]
+    assert "#define HELIX_USE_RWKV_CM 1" in text
+    for m in ("r", "k", "v"):
+        assert f"helix_cm_{m}_w[HELIX_LAYERS]" in text
+    # CM 之后仍走 out_proj
+    assert "helix_out_proj_w[HELIX_LAYERS]" in text
+
+
+def test_export_rejects_memory_msm(tmp_path):
+    """memory/MSM/neuromod 尚未落地 C 端，必须显式拒绝而不是静默导出错模型。"""
+    src = _ckpt_full(tmp_path, "mem.pt", use_memory=True)
+    with pytest.raises(NotImplementedError):
+        export_header(str(src), str(tmp_path / "mem.h"))
 
 
 def test_deploy_refuses_and_force_overwrites(tmp_path):

@@ -62,7 +62,7 @@ CloumiInfer/
 │   │   ├── rag_flow.py      # 检索增强 + 事实校验（ground_answer）
 │   │   └── static/index.html# Web 调试台
 │   └── backend_c/
-│       ├── helix_inference.h# 新版内核（1.1.0，源自 Cloumi-Text-Helix 部署副本）
+│       ├── helix_inference.h# 新版内核（1.2.0，源自 Cloumi-Text-Helix 部署副本 + 附属结构）
 │       ├── MANIFEST.json    # 上游/本地 sha256 与版本
 │       └── deploy.py        # 冲突检测 + 校验 + 备份
 ├── tests/                   # test_parity / test_cli / test_server / test_convert / test_export
@@ -120,6 +120,18 @@ loaded = load_model(path, vocab_path=None, device="cpu")# -> LoadedModel(model, 
 13. **协议模型输出常写错标记**：`</step` 当 `<step`、`<|back node=` 当 `to=`、
     `<|ans to=3|>` 不带答案文本。`replay` 对前两者容错并记录其余到 `errors`；
     45M 原型答案槽经常为空，属基座能力问题（DESIGN.md 6.5 已记录）。
+14. **附属权重固定 INT8 per-tensor**：MoE 专家 / PFC / RWKV-CM / Engram 表 /
+    早退头不走主干 INT4 per-channel 打包（避免混合精度打包冲突）。MoE 的
+    `w1/w2` 导出时转置为 `[out][in]` 以匹配 C 的 `y = W @ x`。
+15. **MoE / RWKV-CM 之后仍要过 `out_proj`**（只有 Hadamard 的 `out_mix` 替代
+    `out_proj`）。PFC 的 `pfc_sum / pfc_n` 是**全层共享**累加器（PyTorch step
+    用同一个 cache 键），C 端不能按层分开，否则 logits 与 Python 不一致。
+16. **EarlyRise 在 C 端不省层计算**：与 `step_with_exits` 一致，仍跑满全部层，
+    只把采样来源切到早退层 logits；多个早退层按层序取第一个达标者。
+    默认 `early_threshold = -1`（关闭），需调用 `setEarlyThreshold(x)` 开启。
+17. **C 内核未编译验证**：本机无 g++/clang，只做了导出文本断言；改内核后
+    必须同步 `backend_c/MANIFEST.json` 的 sha256/bytes（现在 1.2.0）。
+    另：`HX_MEM_POOL_SIZE` 默认 1MB，开 MoE/Engram 且词表大时需按需调大。
 
 ## 6. 阶段计划
 
@@ -135,8 +147,8 @@ loaded = load_model(path, vocab_path=None, device="cpu")# -> LoadedModel(model, 
   `early-rise`（早退层置信度提前出词），接入引擎 / CLI / 服务（`decode_mode`）
 - [x] P9 Kernifer 协议层：控制标记词表（注入式 `KerniferVocab`）、轨迹解析
   `parse_trace` / 状态机回放 `replay`、`KerniferRunner`、约束解码 `allowed_ids`
-- [ ] P10 C 后端补齐：MLA / MoE / EarlyRise / Engram / Hadamard 的导出与内核
-  （当前 C 内核仅覆盖 GQA / 低秩或全秩 Q / RouteGate / FrozenState / RoPE）
+- [x] P10 C 后端补齐：MLA / MoE(+PFC) / RWKV-CM / Engram / Hadamard / EarlyRise
+  的导出与内核（附属权重固定 INT8 per-tensor；memory/MSM/neuromod 仍显式拒绝）
 
 ## 7. 对拍门槛（验收标准）
 
@@ -196,4 +208,11 @@ numpy 初始化失败）+ pytest 8.3.5 + fastapi/uvicorn/httpx。
   `Sampler.distribution` 应用 `allowed_ids`（与 PAD/UNK/SOS 屏蔽取交集，
   交集为空则忽略白名单）。`kernifer_human_v3.pt` 端到端：整条轨迹回放
   `nodes=6 / errors=0`，答案为空（45M 基座能力问题，非协议问题）。测试 43 passed。
-- 下一步：P10 C 后端补齐附属结构；P7 README 与 `0.1.0` 发布。
+- 2026-11-21：P10 C 后端补齐 —— `export.py` 支持 MLA / MoE(+PFC) / RWKV-CM /
+  Engram / Hadamard / EarlyRise 的结构检测、量化、宏与权重；内核升级 1.2.0，
+  新增 `moeFFN` / `cmMix` / `engramAdd` / `earlyMaybe` / `matVecI8` /
+  `hadamardMix`，`begin()` 补附属缓冲空检查，早退默认关闭。修掉 `kv_proj`
+  输出为 `2*K*D` 的头数推导错误（原按 `K*D` 推导会得到双倍 kv_heads）。
+  新增 4 条导出测试（MLA+MoE+PFC+Engram+Early / Hadamard / CM / memory 拒绝），
+  测试 47 passed。C 端无编译器，未做二进制对拍。
+- 下一步：P7 README 与 `0.1.0` 发布。
