@@ -34,6 +34,9 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--arch", default="auto",
                    choices=("auto", "helix", "llama", "gguf", "onnx"),
                    help="强制权重格式（auto 按扩展名/config.json 探测）")
+    p.add_argument("--backend", default="torch",
+                   choices=("torch", "aether", "auto"),
+                   help="执行后端：torch eager / AetherFlow 图 / auto（有 aetherflow 则用图）")
 
 
 def _add_sampling_args(p: argparse.ArgumentParser) -> None:
@@ -129,6 +132,33 @@ def _build_draft(args, vocab_size: int, device: str):
     return draft.to(device)
 
 
+def _maybe_aether(model, backend: str):
+    """按 ``--backend`` 把模型包成 AetherFlow 图执行器（torch 路径原样返回）。
+
+    显式 ``aether`` 时找不到 aetherflow / 结构不支持都直接报错，不静默退回
+    torch——"以为在用图、其实在跑 eager"比失败更难排查。
+    """
+    if backend == "torch":
+        return model
+    from .aether import available
+
+    if not available():
+        if backend == "auto":
+            print("[cloumi-infer] 未找到 aetherflow，--backend auto 回退 torch",
+                  file=sys.stderr, flush=True)
+            return model
+        raise RuntimeError(
+            "未找到 aetherflow：请把仓库放到 CloumiInfer 同级目录，"
+            "或设置 CLOUMI_AETHERFLOW_PATH"
+        )
+    from .aether.model import AetherCausalLM
+
+    wrapped = AetherCausalLM(model)
+    print(f"[cloumi-infer] 执行后端 aether（{wrapped.kind} 图）",
+          file=sys.stderr, flush=True)
+    return wrapped
+
+
 def _load(args) -> tuple[LoadedModel, InferenceEngine]:
     device = _resolve_device(args.device)
     arch = getattr(args, "arch", "auto")
@@ -155,8 +185,9 @@ def _load(args) -> tuple[LoadedModel, InferenceEngine]:
     print(f"[cloumi-infer] {os.path.basename(str(loaded.path))} "
           f"params={n_params:,} vocab={vocab_size} device={device}",
           file=sys.stderr, flush=True)
+    model = _maybe_aether(loaded.model, getattr(args, "backend", "torch"))
     draft = _build_draft(args, vocab_size, device)
-    eng = InferenceEngine(loaded.model, vocab, device=device,
+    eng = InferenceEngine(model, vocab, device=device,
                           vocab_size=vocab_size, draft=draft)
     return loaded, eng
 
@@ -515,7 +546,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = ap.parse_args(argv)
     try:
         return args.func(args) or 0
-    except (FileNotFoundError, ValueError) as e:
+    except (FileNotFoundError, ValueError, RuntimeError) as e:
         print(f"[error] {e}", file=sys.stderr)
         return 2
 

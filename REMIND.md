@@ -160,6 +160,33 @@ loaded = load_model(path, vocab_path=None, device="cpu")# -> LoadedModel(model, 
     反量化才炸（否则会先 reshape 出错，错误信息误导）。
 26. **ONNX 只当权重容器**：只读 `graph.initializer`，超参优先取同目录 `config.json`，
     缺失时按张量形状推断；不引入 onnxruntime，也不执行 ONNX 图。
+27. **AetherFlow 算子参数必须用关键字**：`g.reshape(x, shape=(...))`、
+    `g.slice(x, dim=..., start=..., stop=...)`、`g.broadcast_to(x, shape=...)`、
+    `g.transpose(x, perm=...)`。位置参数会被当成第二个输入，报「接受 1 个输入，
+    收到 2 个」。`g.concat(a, b, axis=...)` 是可变参数，不能传 list；
+    `g.embedding(table, ids)` 表在前。
+28. **Helix 只有 S=1 的 step 图**：SSM 是跨 token 递推，状态无法从整段 forward
+    一次导出，所以 `AetherCausalLM.prefill` 在宿主逐 token 循环；对外结果与
+    torch 一致，但没有 `has_native_prefill`。Llama 仍是整段 prefill 图，按
+    `(batch, seq, kv_len)` 分桶缓存。
+29. **Helix 的 `ssm.a` 是派生常量**：`a = -exp(A_log)[arange(D)*S//D]` 与输入无关，
+    在 `flat_helix_weights` 里预计算成普通权重输入（`w.layers.i.ssm.a`），
+    不放进图里算，省一次 exp/索引。
+30. **稳定 softplus 需要一个 `one` 图输入**：`max(x,0)+log(exp(-|x|)+1)` 里的 1
+    若写成常量会依赖构图 API 的常量语义；这里把 `one` 作为标量输入喂入，
+    数值稳定且不依赖算子实现细节。
+31. **图后端只支持主骨干 + 纯线性附属结构**：`qkv_rank>0`、`use_mla`、GQA、
+    有无 RoPE 都已对拍通过；`memory / msm / moe / pfc / hadamard / route_gate /
+    rwkv_cm / neuromod / engram / shared_layers / delta / frozen_state` 会
+    在 `AetherCausalLM` 构造时显式 `NotImplementedError`，避免「能跑但结果悄悄错」。
+32. **`AetherCausalLM` 必须实现 `eval()` / `train()` 代理**：引擎构造时会调用
+    `model.eval()`，只包 forward/step 会直接 AttributeError。
+33. **CUDA 路径本机不可测**：`tests/test_aether_cuda.py` 在无 `torch.cuda` /
+    构造不出 `CudaBackend` 时显式 skip；真机校验用
+    `python scripts/verify_aetherflow_cuda.py`（`fallback=False`，失败报具体原因，
+    打印 Llama/Helix 与参考后端逐位比较的最大误差）。容差 5e-3（f32）。
+34. **CLI `--backend` 默认 `torch`**：显式 `aether` 时找不到 aetherflow 或结构不支持
+    都直接报错；`auto` 才在缺失时回退 torch 并打印提示。不静默切换执行路径。
 
 ## 6. 阶段计划
 
@@ -271,3 +298,13 @@ onnxruntime）。本机仍无 CUDA，CUDA 路径测试需 `skipif`。
   `onnx_weights.py`（initializer 作权重源）；`registry.load_model` 自动探测
   HF 目录 / `.gguf` / `.onnx`，CLI 增加 `--arch {auto,helix,llama,gguf,onnx}`。
   新增测试 21 条（合成 GGUF 逐字节校验反量化），全量 76 passed。
+- 2026-11-21：**M3 AetherFlow 图后端** —— `aether/graph_llama.py`（整段 prefill
+  图 + 单 token step 图，按 `(batch,seq,kv_len)` 分桶）、`aether/graph_helix.py`
+  （Helix 主骨干 S=1 step 图：SSM 递推 + 窗口注意力 + GQA + split-half RoPE +
+  slice/concat 左移 cache）、`aether/model.py`（`AetherCausalLM` 满足 `CausalLM`
+  契约；Helix prefill 逐 token）、`aether/__init__.py`（仓库同级路径注入 +
+  `available()`）。`tests/test_aether_parity.py` 11 条：Llama/Helix 六种配置
+  逐步 diff ≤ 6e-8，含引擎端到端与显式拒绝用例。CLI 新增
+  `--backend {torch,aether,auto}`。CUDA：`tests/test_aether_cuda.py`（无设备
+  skip）与 `scripts/verify_aetherflow_cuda.py`（真机 `fallback=False` 校验，
+  Llama/Helix 对拍 + 最大误差）。全量 87 passed, 3 skipped。
