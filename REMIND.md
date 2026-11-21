@@ -380,7 +380,10 @@ onnxruntime）。本机仍无 CUDA，CUDA 路径测试需 `skipif`。
     `warnings.warn` 回退 eager。`InferenceEngine.__init__` 生成 `_step_fn`，
     `Session.step` 优先用它（`step_fn=None` 时等价 `model.step`）。
     torch.compile 是惰性的，真正编译错误可能在首次调用才抛，此开关只保证
-    「脚手架失败可回退」。CPU 上常因动态 shape 反复重编译，默认关闭。
+    「脚手架失败可回退」。**实测（Windows CPU 无 C++ 编译器）**：inductor
+    首次调用抛 `InvalidCxxCompiler`，因此 `maybe_compile` 里额外打开
+    `torch._dynamo.config.suppress_errors = True`，让首次调用自动回退 eager
+    （只打印 dynamo 警告），推理不再直接崩掉。
   - `ssm_fused.has_cuda_fastpath()` / `window_attn_fused.has_cuda_fastpath()`：
     只探测 `torch.cuda.is_available()` + `csrc/*.hip` 是否存在，**不触发 JIT**，
     首次结果缓存。CUDA 上不可用时 HelixSSM 回退分块 scan、窗口注意力回退
@@ -401,5 +404,34 @@ onnxruntime）。本机仍无 CUDA，CUDA 路径测试需 `skipif`。
     （bench 内存口径 + `CLOUMI_COMPILE` / 连续批处理 / HLM 步进优化）、
     安装 extras 与测试计数（109 项：105 通过、4 跳过）。
   - 本里程碑只改文档与包元数据，不动推理代码；M1–M7 每个里程碑单独提交。
-- 下一步（可选）：PagedKVCache 真正接入 attention、Helix 附属结构的图后端覆盖、
+- 2026-11-21：**性能实测（Windows CPU，py3.8 / torch 2.4.1+cpu / 4 threads，无 CUDA）**
+  —— 均为单进程实测值，跨进程有 ±10% 波动，只用于量级比较。
+  - Helix 真实模型 `models/nucleus_helix_zh_base.pt`（6.3M 参数 / 24.05 MiB）：
+    - 纯 `model.step` 循环：6.4–7.6 ms/tok（131–162 tok/s）；
+    - 引擎 `generate_batch`：约 140 tok/s。**差值来自 `engine._stream` 每 token
+      都 `self.decode(gen)`（O(n²) 文本拼接）**，长输出时这部分占比更高；
+    - prefill（逐 token 喂）4/32/128 token 均约 145 tok/s —— Helix 没有并行
+      prefill，`prefill` 只是 step 的循环封装；
+    - 量化：fp32 24.05 MiB → int8 11.68 MiB（-51%）/ 90.2 tok/s；
+      int4 9.61 MiB（-60%）/ 42.4 tok/s（`replaced=56, skipped=['out_head']`）。
+      CPU 上反量化开销大于带宽收益，**int8 已是当前 CPU 的最优点，int4 不建议**；
+    - 连续批处理：`stats={'serial': True, 'max_batch_seen': 1}`，4 条并发
+      143.4 tok/s ≈ 单条 140.6 tok/s，**Helix 走 serial 路径，批处理不提速**。
+  - Llama tiny（4 层 / hidden 256 / 16.01 MiB，随机权重）：
+    - torch fp32 decode 2.74–3.13 ms/tok（320–365 tok/s）；
+      prefill 32/128/256 = 6.1k/10.8k/12.1k tok/s；
+    - int8 4.76 MiB → 191 tok/s；int4 2.88 MiB → 94 tok/s（同 Helix 结论）；
+    - AetherFlow fp32 91.8 tok/s、int8 51.1 tok/s，prefill 比 torch 慢 2.7–4x：
+      **小模型下图构建/调度开销占主导**，图后端适合大模型或 CUDA；
+    - 连续批处理（每条 32 token）：1/4/8 条 = 286.1/705.5/1081.7 tok/s
+      （8 条约 3.8x，`max_batch_seen` = 1/4/8，`serial=False`）。
+  - `CLOUMI_COMPILE=1`：本机无 C++ 编译器，inductor 首次调用失败后靠
+    `suppress_errors` 回退 eager，330.4 tok/s（与 eager 同量级，无收益）。
+  - M5(`9a28888`) vs M6(`8f583de`) 同模型交替测 4 轮：M6 中位 7.003/6.886
+    ms/tok，M5 中位 6.943/6.804 ms/tok —— **差异在噪声内（CPU 收益 <1%）**；
+    M6 的原地化主要省分配，对 CPU 小 batch 不是瓶颈。
+  - Qwen3-0.6B 权重加载失败：HF loader 严格拒绝 Qwen3 独有的
+    `self_attn.q_norm/k_norm`，属当前支持边界（仅 Llama 架构）。
+- 下一步（可选）：`engine._stream` 改增量 decode（去掉 O(n²) 拼接）；
+  PagedKVCache 真正接入 attention、Helix 附属结构的图后端覆盖、
   CUDA 真机跑 `scripts/verify_aetherflow_cuda.py` 与 `CLOUMI_COMPILE=1` 基准。

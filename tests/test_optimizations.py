@@ -47,6 +47,10 @@ def test_helix_step_with_memory_path():
 def test_compile_fallback(monkeypatch):
     """torch.compile 抛错时回退 eager 原函数，并给出 warning。"""
     monkeypatch.setenv("CLOUMI_COMPILE", "1")
+    import torch._dynamo
+
+    old = torch._dynamo.config.suppress_errors
+    monkeypatch.setattr(torch._dynamo.config, "suppress_errors", old)
 
     def boom(*args, **kwargs):
         raise RuntimeError("backend unavailable")

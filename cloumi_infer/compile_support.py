@@ -39,6 +39,15 @@ def maybe_compile(fn, mode: str = "reduce-overhead", dynamic: bool = False):
         if compile_fn is None:
             warnings.warn("当前 torch 无 torch.compile，回退 eager 执行")
             return fn
+        # torch.compile 是惰性的：真正的编译错误（如 Windows 上没有 C++ 编译器、
+        # 遇到不支持的算子）在首次调用才抛出。打开 dynamo 的 suppress_errors，
+        # 让首次调用自动回退 eager，避免推理直接崩溃。
+        try:
+            import torch._dynamo
+
+            torch._dynamo.config.suppress_errors = True
+        except Exception:
+            pass
         return compile_fn(fn, mode=mode, dynamic=dynamic)
     except Exception as exc:  # 后端不可用 / 版本不支持
         warnings.warn(f"torch.compile 失败，回退 eager 执行：{exc}")
