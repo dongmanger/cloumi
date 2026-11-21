@@ -517,3 +517,84 @@ onnxruntime）。本机仍无 CUDA，CUDA 路径测试需 `skipif`。
   分配、**无法批内拼装而强制串行**，不是 gather 的开销；INT8 在 CPU 上
   反量化成本远大于省下的读带宽，只适合内存受限场景。
 - 当前测试基线：**120 passed, 4 skipped**。
+
+## WSL + AMD 显卡实测（2026-11-21）
+
+目标：在 Windows 主机（torch 2.4.1+cpu、无 HIP SDK）之外，用 WSL2 的 DXG 直通
+把 AMD Radeon RX 7650 GRE（RDNA4 / gfx1100）跑起来。
+
+**环境事实**
+- WSL2 Ubuntu 22.04，内核 `6.18.33.2-microsoft-standard-WSL2`，
+  `/dev/dxg`（`crw-rw-rw-`）存在；**没有 `/dev/kfd`**（WSL 走 DXG，不是原生 ROCm）。
+- 系统 ROCm **7.2.53211**：`/opt/rocm/bin/rocminfo` 能识别
+  `gfx1100` / `amdgcn-amd-amdhsa--gfx1100` / Marketing Name `AMD Radeon RX 7650 GRE`；
+  `/opt/rocm/lib/librocdxg.so.1`、`libhsa-runtime64.so.1.18.70204`（含 `/dev/dxg` 字符串）。
+- Python 3.10.12，pip 22.0.2（装大 wheel 必须 `--no-cache-dir`，否则报
+  `ValueError: Memoryview is too large`）。
+
+**torch 的坑（重要）**
+- 装 `torch==2.9.1+rocm6.4`（`--index-url .../whl/rocm6.4`）能装成功，但
+  `torch.cuda.is_available()` **恒为 False**：
+  - wheel 自带 `torch/lib/libhsa-runtime64.so`（SONAME `libhsa-runtime64.so.1`）
+    **不含** `/dev/dxg`，且与系统 7.2 的 HSA runtime 同名；进程里先加载者胜出，
+    所以 torch 的 6.4 runtime 看不到 DXG 设备。
+  - 结论：**6.4 wheel 在 WSL/DXG 上不可用**，不是权限/驱动问题（root 直接跑也一样）。
+- 另：同一进程里 `import torch`（6.4）之后再构造 AetherFlow 的 hip 后端会
+  `hipInit 失败 code=100`，原因同上（hsa-runtime SONAME 冲突）。
+  要用 AetherFlow HIP，进程里**不要 import torch**。
+- 修复方向：装 `torch==2.10.0+rocm7.0`（`.../whl/rocm7.0`，ROCm 7.0 的 HSA
+  runtime 应与系统 7.2 一样带 DXG 检测）。验证命令：
+  `wsl -e bash -lc "python3 -c 'import torch; print(torch.__version__, torch.cuda.is_available())'"`
+
+**AetherFlow `hip` 后端：已在本机跑通（不依赖 torch/cupy）**
+```bash
+# 必须显式给 HIP_PATH 与 LD_LIBRARY_PATH，并且进程内不要 import torch
+HIP_PATH=/opt/rocm LD_LIBRARY_PATH=/opt/rocm/lib:$LD_LIBRARY_PATH python3 ...
+```
+- 构造：`af.get_backend("hip", fallback=False)` → `HipBackend`；
+  `device_info` 为 `DeviceInfo(name='AMD Radeon RX 7650 GRE', total_memory_bytes=8.5GB)`。
+  注意 `aetherflow` 是源码目录，`sys.path` 要加的是
+  `/mnt/g/Cloumi/aetherflow`（内层包），只加 `/mnt/g/Cloumi` 会拿到空 namespace 包。
+- 数值：8×16 @ 16×32 f32，max|err| = **1.9e-6**。
+- 算力：4096³ f32 = **52.7 ms / 2.61 TFLOPS**；同机 WSL numpy CPU
+  （485 ms / 283 GFLOPS）→ **9.2x**。
+- m=1 GEMV（1024×3072）：`execute` 3.78 ms；`capture` 成 hipGraph 后
+  `plan.run` **1.93 ms（2.0x）**。瓶颈不是算力，而是每次把权重
+  host→device 拷贝。`plan.mutable_inputs` / `plan.memory_bytes` 是**属性**不是方法；
+  `b.capture(g, sample_inputs=feed)` → `plan.run(feed)`。
+- 推论：图后端要真正跑 0.6B decode，需要让权重常驻显存（capture 时只把
+  token id 作为可变输入），否则每 token 都要重传权重，收益会被吃掉。
+
+**torch 2.10.0+rocm7.0：可用，但必须 `LD_PRELOAD` 系统 HSA**
+- wheel 自带 `torch/lib/libhsa-runtime64.so` **仍不含** `/dev/dxg`（和 6.4 一样），
+  但 SONAME 与系统 7.2 相同（`libhsa-runtime64.so.1`），所以预加载系统版本即可顶替：
+  ```bash
+  LD_PRELOAD=/opt/rocm/lib/libhsa-runtime64.so.1 python3 ...
+  ```
+- 验证结果：`2.10.0+rocm7.0`、`torch.version.hip=7.0.51831`、
+  `torch.cuda.is_available()=True`、设备 `AMD Radeon RX 7650 GRE`、**7.9 GiB**。
+- 两条路径的互斥关系：torch 路径要 `LD_PRELOAD`；AetherFlow `hip` 路径不要
+  `import torch`、也不用 `LD_PRELOAD`（它按 `HIP_PATH`/`LD_LIBRARY_PATH` 找 7.2）。
+- 安装踩坑：`pip install torch==2.10.0+rocm7.0` 必须先 `--no-cache-dir`；
+  6.4 与 7.0 版本号不同，`--force-reinstall` 不必需；装完 `triton-rocm 3.6.0` 会随附。
+
+**Qwen3-0.6B 实测（GPU = WSL2 / RX 7650 GRE / fp32 + warm）**
+
+| 场景 | Windows CPU（4 threads） | WSL GPU | 加速 |
+|---|---:|---:|---:|
+| prefill 32（并行） | 116.9 tok/s | **853.8 tok/s** | 7.3x |
+| prefill 128（并行） | 172.7 tok/s | **2442.7 tok/s** | 14.1x |
+| prefill 128（逐 token） | 9.6 tok/s | 33.4 tok/s | 3.5x |
+| decode 单条（端到端） | 9.72 tok/s | **19.2–22.3 tok/s** | 2.0–2.3x |
+| decode batch4 | 21.4 tok/s | **60.2 tok/s** | 2.8x |
+| decode batch8 | — | **70.3 tok/s**（fp16 80.2） | — |
+
+- 纯 kernel：fp16 4096³ matmul **7.4 TFLOP/s**（首次 4.1，需预热）。
+- fp32 峰值显存 2.26 GiB；fp16 单条不涨反降（16.6 tok/s），batch8 才 +14%。
+- **decode 的瓶颈是 kernel launch 而不是带宽**：32 token / 1437 ms ≈ 45 ms/token，
+  28 层 × 每层约 7 个小 kernel，WSL 上每次启动约 0.1–0.2 ms。batch 越大越摊薄
+  （1→4→8：22.3→60.2→70.3 tok/s）。
+- **分页 KV 在 GPU 上更吃亏**：batch4 从 60.2 降到 17.0 tok/s（-72%），
+  每步 gather + 强制串行把 kernel 数放大；CPU 上只慢 1.5x。GPU 场景默认用连续 KV。
+- `generate_batch` 的 `last_batch_stats` 在 GPU 上确认 `serial=False, max_batch_seen=8`，
+  即真批处理生效。

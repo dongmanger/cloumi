@@ -254,6 +254,35 @@ torch 2.4.1+cpu（无 GPU）实测（2026-11-21）：
 CPU 无统一分配器统计，峰值来自 `tracemalloc`（只覆盖 Python 侧分配，偏小），
 `peak_mem_scope` 标明口径（`cuda` / `cpu-tracemalloc`），两种数字不可直接比较。
 
+### GPU 实测（AMD RX 7650 GRE / WSL2 / ROCm 7.2）
+
+本机 Windows 侧没有 HIP SDK，GPU 数据跑在 WSL2：`/dev/dxg` 直通 + 系统 ROCm 7.2，
+torch 用 `2.10.0+rocm7.0`。**必须预加载系统 HSA runtime**，因为 wheel 自带的
+`libhsa-runtime64.so` 不含 `/dev/dxg` 支持（SONAME 相同，可直接顶替）：
+
+```bash
+LD_PRELOAD=/opt/rocm/lib/libhsa-runtime64.so.1 python3 your_script.py
+```
+
+Qwen3-0.6B（fp32，预热后取最好值）：
+
+| 场景 | Windows CPU（4 threads） | GPU | 加速 |
+|---|---:|---:|---:|
+| prefill 32（并行） | 116.9 tok/s | **853.8 tok/s** | 7.3x |
+| prefill 128（并行） | 172.7 tok/s | **2442.7 tok/s** | 14.1x |
+| decode 单条（端到端） | 9.72 tok/s | **19.2–22.3 tok/s** | 2.0–2.3x |
+| decode batch4 | 21.4 tok/s | **60.2 tok/s** | 2.8x |
+| decode batch8 | — | **70.3 tok/s**（fp16 80.2） | — |
+
+- 纯 kernel：fp16 4096³ matmul 7.4 TFLOP/s；fp32 峰值显存 2.26 GiB。
+- decode 的瓶颈是小 kernel 的启动开销（28 层 × 每层约 7 个 kernel），不是显存带宽，
+  所以 batch 越大越划算；单条 fp16 反而略慢。
+- 分页 KV（`paged=True`）在 GPU 上损失更大：batch4 由 60.2 降到 17.0 tok/s，
+  因为每步 gather + 强制串行会放大 kernel 数量。GPU 上默认用连续 KV。
+- 也可用 AetherFlow 的 `hip` 后端（ctypes 直连 ROCm，不依赖 torch/cupy），
+  4096³ fp32 为 52.7 ms / 2.61 TFLOPS；但它每次执行都会重传权重，
+  单 token 场景需配合 `capture`（hipGraph）把权重驻留显存。
+
 可选加速开关（都不改变数学，默认关闭）：
 
 | 开关 | 作用 | 适用 |
