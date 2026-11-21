@@ -571,6 +571,11 @@ onnxruntime）。本机仍无 CUDA，CUDA 路径测试需 `skipif`。
   合批 logits 与逐条一致 1e-5）、`test_helix_batch_matches_single_sequence`
   （三条不同长度 prompt 端到端逐 token 一致，`max_batch_seen == 3`、`serial=False`）。
 - 下一步（未做）：状态快照前缀缓存（`hash(prefix) → 固定状态 clone`）与多 worker 路由。
+- 吞吐实测（CPU，6 层 / embed=256 / expand=2 / d_state=16 / window=64，4 条不同长度
+  prompt、32 token 贪心，取 2 次最快）：
+  `batch=1 42.1 tok/s`、`batch=2 42.7 tok/s（1.01x）`、`batch=4 69.2 tok/s（1.64x）`，
+  三组输出逐 token 一致。batch=2 没有收益说明该尺寸下瓶颈是逐步 Python/框架开销，
+  合批要把 batch 拉大到 4 才能摊薄；大模型或 GPU 上收益会更早出现。
 
 ## WSL + AMD 显卡实测（2026-11-21）
 
