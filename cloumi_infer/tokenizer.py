@@ -393,6 +393,29 @@ class HFBPEVocab:
         return cls(vocab, merges, specials)
 
 
+def token_bytes(vocab, tok: int) -> bytes:
+    """单个 token 对应的 UTF-8 字节；特殊 token / 越界返回 b""。
+
+    字节层是约束解码（structured.py）与增量解码的共同底座：一个 token 可能
+    只是某个 UTF-8 字符的一部分，只有字节才能无损表达。
+    """
+    v = vocab
+    tok = int(tok)
+    if isinstance(v, ByteVocab):
+        return bytes((tok - 4,)) if 4 <= tok < v.vocab_size else b""
+    if isinstance(v, HFBPEVocab):
+        text = v.id2tok.get(tok)
+        if not text or text in v.specials:
+            return b""
+        return bytes(v.u2b[c] for c in text if c in v.u2b)
+    if tok in (0, 2, 3):          # PAD / SOS / EOS
+        return b""
+    try:
+        return v.decode([tok]).encode("utf-8")
+    except Exception:
+        return b""
+
+
 class IncrementalDecoder:
     """token 流 -> 文本增量（流式解码专用，避免每步全量 decode 的 O(n²)）。
 
@@ -432,18 +455,7 @@ class IncrementalDecoder:
 
     def _bytes(self, tok: int) -> bytes:
         """单个 token 对应的 UTF-8 字节；特殊 token 返回空。"""
-        v = self.vocab
-        tok = int(tok)
-        if isinstance(v, ByteVocab):
-            return bytes((tok - 4,)) if 4 <= tok < v.vocab_size else b""
-        if isinstance(v, HFBPEVocab):
-            text = v.id2tok.get(tok)
-            if not text or text in v.specials:
-                return b""
-            return bytes(v.u2b[c] for c in text if c in v.u2b)
-        if tok in (0, 2, 3):          # PAD / SOS / EOS
-            return b""
-        return v.decode([tok]).encode("utf-8")
+        return token_bytes(self.vocab, tok)
 
 
 def build_vocab_from_data(data_path: str, max_vocab: int = 512) -> ChineseVocab:
