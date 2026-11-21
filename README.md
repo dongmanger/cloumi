@@ -1,6 +1,7 @@
 # CloumiInfer
 
-Cloumi Helix 模型的独立推理框架（暂定名）。类比 DeepSeek 的 DeepInfer：把 Nucleus 里的推理链路抽出来，
+Cloumi 模型的独立推理框架（暂定名）：Helix 自研骨干 + Llama 兼容架构。
+类比 DeepSeek 的 DeepInfer：把 Nucleus 里的推理链路抽出来，
 自成一套仓库，**不 import nucleus**。
 
 - Python 推理内核 + 统一采样器（`sampling.py` 是全框架唯一的 token 选择实现）
@@ -8,17 +9,24 @@ Cloumi Helix 模型的独立推理框架（暂定名）。类比 DeepSeek 的 De
   `early-rise`（早退层高置信提前出词）
 - Kernifer 协议层：控制标记词表、轨迹解析与状态机回放、约束解码白名单
 - OpenAI 兼容服务（`/v1/chat/completions` + SSE）+ Web 调试台
-- 权重：`.pt`（兼容现状）与自描述目录（`config.json + tokenizer.json + 权重`）互转
-- C 后端：INT8/INT4 量化导出、内核版本与 sha256 校验、安全的部署流程
+- 权重：`.pt`（兼容现状）、自描述目录、HuggingFace Llama 目录（safetensors）、
+  GGUF（Q4_0 / Q4_K / Q8_0）、ONNX（只作权重源）
+- 执行后端：torch eager、AetherFlow 计算图（Llama 整段 prefill / Helix 逐 token）、
+  C 内核导出（边缘部署）
+- 推理加速：INT8/INT4 仅权重量化、连续批处理、可选 `torch.compile`、CUDA 融合算子
 - CLI：交互对话、单条/批量生成、性能基准
 
 ## 安装
 
 ```bash
-pip install -e .              # 最小依赖（torch）
-pip install -e .[server]      # OpenAI 服务 + 调试台（fastapi/uvicorn）
-pip install -e .[convert]     # 自描述目录转换 / C 导出（numpy/safetensors）
-pip install -e .[dev]         # 测试（pytest/httpx）
+pip install -e .                    # 最小依赖（torch）
+pip install -e .[server]            # OpenAI 服务 + 调试台（fastapi/uvicorn）
+pip install -e .[convert]           # 自描述目录转换 / C 导出（numpy/safetensors）
+pip install -e .[hf]                # HuggingFace safetensors 权重
+pip install -e .[gguf]              # GGUF（纯 Python 解析，无额外依赖）
+pip install -e .[onnx]              # ONNX 权重源（onnx）
+pip install -e .[aetherflow]        # AetherFlow 图后端
+pip install -e .[dev]               # 测试（pytest/httpx）
 ```
 
 要求 Python >= 3.8，torch >= 2.1；Windows/Linux CPU 均可跑。
@@ -109,21 +117,60 @@ cfg = runner.constrained_cfg(SamplingConfig(temperature=0), extra_ids=[...])
 `replay` 对真实模型输出容错（`</step` 开标签、`back node=` 别名、引用不存在的
 节点等），失败动作进 `rr.errors`，不会中断整条轨迹。
 
-## 权重格式
+## 支持的模型与权重格式
 
-两种都可直接 `--ckpt` 指向：
+`load_model(path)` 按扩展名 / 目录内容自动探测，`--ckpt` 接受同一套路径：
 
-1. **`.pt`**：Nucleus 训练产出的 checkpoint，词表在同目录 `*.vocab.json`。
-2. **自描述目录**：`config.json`（含 `format: cloumi-infer/1`、模型超参、权重文件名、
-   `signature`）+ `model.pt` 或 `model.safetensors` + `tokenizer.json`。
+| 模型 | 权重形式 | 说明 |
+|---|---|---|
+| Helix（自研） | `.pt` ckpt | Nucleus 训练产出，词表在同目录 `*.vocab.json` |
+| Helix | 自描述目录 | `config.json`（`format: cloumi-infer/1`、超参、权重文件名、`signature`）+ `model.pt` / `model.safetensors` + `tokenizer.json` |
+| Llama（HF 架构） | HF 目录 | `config.json` + `*.safetensors`；支持 GQA、RoPE、`tie_word_embeddings` |
+| Llama | GGUF（`.gguf`） | 纯 Python 解析，支持 **Q4_0 / Q4_K / Q8_0**；其它量化类型显式报错 |
+| Llama | ONNX（`.onnx`） | **只作权重源**（读取 initializer），不执行 onnxruntime 图；需要 `onnx` |
 
-互转：
+```python
+from cloumi_infer import load_model
+
+loaded = load_model("models/TinyLlama-1.1B")      # HF 目录
+loaded = load_model("models/qwen2.5-0.5b-q4_k.gguf")
+loaded = load_model("checkpoints/text_model.pt")  # Helix
+```
+
+GGUF 的 K-quant 按 block（Q4_K 每 32 权重一组）解包：6-bit scale/min + 4-bit
+量化值，逐组还原成 f32 后再加载，不在推理时保留压缩格式。
+
+互转（Helix 自描述目录）：
 
 ```bash
 cloumi-infer convert --src checkpoints/text_model.pt --dst models/text_model
 cloumi-infer convert --src models/text_model --dst rebuild.pt
 cloumi-infer convert --src checkpoints/text_model.pt --dst models/tm --safetensors
 ```
+
+## 执行后端与量化
+
+`--backend` 选择执行后端，`--quant` 选择权重量化：
+
+| 后端 | Helix | Llama | 说明 |
+|---|---|---|---|
+| `torch`（默认） | 全部结构 | 全部 | eager 执行，唯一无限制的路径 |
+| `aether` / `auto` | 主骨干 | 全部 | AetherFlow 计算图；Helix 遇到 engram / memory / msm / moe / pfc / hadamard / route_gate / rwkv_cm / neuromod / delta / frozen_state 会**显式报错**，不静默降级 |
+| C 内核 | 主骨干 + 附属结构 | 不支持 | `export-c` / `deploy`，面向边缘部署 |
+
+| 量化 | 效果 | 限制 |
+|---|---|---|
+| `--quant int8` | 仅权重量化（INT8），省常驻内存与读带宽 | torch 全模型；AetherFlow Llama 图内 `linear_i8`；Helix 图需先 `dequantize_model()` |
+| `--quant int4` | 仅权重量化（INT4） | torch 全模型；AetherFlow 在宿主侧反量化（**只省显存，不省算力**） |
+| `--quant fp16` | 全部参数转 half | 仅 CUDA（CPU 上半精度算子不全） |
+
+```bash
+cloumi-infer generate --ckpt models/TinyLlama-1.1B --backend auto --quant int8 \
+    --prompt "你好" --stats
+```
+
+量化不改变采样与解码路径，只替换 `nn.Linear`；`tok_emb / out_head / norm` 默认跳过，
+避免词表与归一化精度损失（tie embeddings 时两端共享参数，自动去重）。
 
 ## OpenAI 兼容服务
 
@@ -185,6 +232,22 @@ torch 2.4.1+cpu（无 GPU）实测（2026-11-21）：
 - `early-rise` 需要 ckpt 带 `early_exit_layers`（早退头），现有公开 ckpt 都没有，
   因此没有真实基准数据；随机模型上的功能验证见 `tests/`。
 
+`bench` 除吞吐外还返回 `weight_bytes / weight_mib / peak_mem_mb / peak_mem_scope`。
+CPU 无统一分配器统计，峰值来自 `tracemalloc`（只覆盖 Python 侧分配，偏小），
+`peak_mem_scope` 标明口径（`cuda` / `cpu-tracemalloc`），两种数字不可直接比较。
+
+可选加速开关（都不改变数学，默认关闭）：
+
+| 开关 | 作用 | 适用 |
+|---|---|---|
+| `CLOUMI_COMPILE=1` | 对 `model.step` 调 `torch.compile(mode="reduce-overhead")`；失败自动回退 eager 并 warning | CUDA 解码收益明显；CPU 易反复重编译 |
+| `serve --batch-mode batched --max-batch N` | 连续批处理，多条请求共用一次前向 | Llama 真批；Helix 的 SSM 状态带标量 pos，自动串行（`last_batch_stats["serial"]`） |
+| `--quant int8/int4` | 仅权重量化，降低常驻内存与读带宽 | 见上节限制；不减少计算量 |
+
+Helix 单 token 步进本身也做了零开销处理：记忆通路未启用时不累加 0，残差用
+`out.add_(res)` 原地相加，并为 SSM / 窗口注意力探测 CUDA 融合算子（可用才走，
+否则回退等价的 torch 实现）。
+
 ## 与 Nucleus 的行为差异（有意）
 
 | 场景 | Nucleus | CloumiInfer |
@@ -204,4 +267,6 @@ python -m pytest tests -q
 ```
 
 覆盖：增量 vs 全量前向 `max|Δ| < 1e-5`、采样器行为、EOS/UNK 引擎路径、CLI、OpenAI 服务
-（含 SSE 一致性、并发 429）、权重互转、C 导出与部署校验。当前共 48 项，全部通过。
+（含 SSE 一致性、并发 429）、权重互转、HF/GGUF/ONNX 加载、AetherFlow 与 torch 对拍、
+连续批处理一致性、INT8/INT4 量化误差、HLM 步进优化回归、C 导出与部署校验。
+当前共 109 项：105 通过，4 项需 CUDA / 可选依赖而跳过。

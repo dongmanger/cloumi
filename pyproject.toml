@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cloumi-infer"
-version = "0.1.0"
+version = "0.2.0"
 description = "Self-contained inference framework for Cloumi Helix models"
 requires-python = ">=3.8"
 dependencies = [
@@ -15,6 +15,14 @@ dependencies = [
 server = ["fastapi>=0.110", "uvicorn>=0.27"]
 convert = ["numpy>=1.24", "safetensors>=0.4"]
 dev = ["pytest>=8", "httpx>=0.24"]
+# HuggingFace Llama 目录（config.json + *.safetensors）
+hf = ["safetensors>=0.4"]
+# GGUF 为纯 Python 解析（Q4_0 / Q4_K / Q8_0），无第三方依赖
+gguf = []
+# ONNX 只作为权重源（不执行 onnxruntime 图）
+onnx = ["onnx>=1.15"]
+# AetherFlow 图后端（与 CloumiInfer 同级目录或已安装均可）
+aetherflow = ["aetherflow>=0.1"]
 
 [project.scripts]
 cloumi-infer = "cloumi_infer.cli:main"

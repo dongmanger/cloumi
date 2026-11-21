@@ -187,6 +187,23 @@ loaded = load_model(path, vocab_path=None, device="cpu")# -> LoadedModel(model, 
     打印 Llama/Helix 与参考后端逐位比较的最大误差）。容差 5e-3（f32）。
 34. **CLI `--backend` 默认 `torch`**：显式 `aether` 时找不到 aetherflow 或结构不支持
     都直接报错；`auto` 才在缺失时回退 torch 并打印提示。不静默切换执行路径。
+35. **aetherflow 是源码目录，不是 pip 安装包**：`cloumi_infer/aether/import_af()`
+    先试 `import aetherflow` 并用 `hasattr(af, "Graph")` 校验，再依次尝试
+    `CLOUMI_AETHERFLOW_PATH` 与 CloumiInfer 同级 `aetherflow/`（找到后插入
+    `sys.path`）。不要用 `importlib.metadata`——`pip show` 找不到源码目录。
+    本仓库对 aetherflow 只读，不修改对方一行代码。
+36. **图里不做 gather / repeat / RoPE**：AetherFlow 图算子有限，RoPE 的 cos/sin
+    在宿主侧用模型自带 `RotaryEmbedding` 预计算后作为图输入；cache 更新用
+    `slice + concat` 左移实现，不引入可变状态。遇到无法等价表达的结构一律
+    `NotImplementedError`（见第 31 条），不静默近似。
+37. **分页 KV 仍是独立存储层**：`PagedKVCache(block_size=16)` 只负责块分配 /
+    `block_table` / `gather` / 统计，attention 仍用连续 KV。调度器的 `max_seq`
+    是单序列上限，超限抢占最早序列（丢弃 cache，需要时从头重算），代价是
+    O(已生成长度) 的重算，不是免费的换页。
+38. **batched 只覆盖非流式**：服务端 `BatchRunner` 把窗口内同模型请求聚成一批
+    调 `generate_batch`（一次返回整段）；SSE `stream=true` 仍逐条
+    `generate(stream=True)`。因此 `--batch-mode batched` 对纯流式客户端不提并发，
+    但输出与串行逐位一致。
 
 ## 6. 阶段计划
 
@@ -206,6 +223,9 @@ loaded = load_model(path, vocab_path=None, device="cpu")# -> LoadedModel(model, 
   的导出与内核（附属权重固定 INT8 per-tensor）
 - [x] P11 C 后端补齐附属物：Memory（静态+动态槽）/ Neuromod（`setNeuromod`），
   内核 1.3.0；MSM 因每层 MB 级状态显式拒绝并给出估算
+- [x] P12 主流模型与推理加速（M1–M6）：统一 `CausalLM` 契约 + Llama、HF/GGUF/ONNX
+  权重、AetherFlow 图后端、KV 分页与连续批处理、INT8/INT4 仅权重量化、HLM 步进优化
+- [x] P13 发布 `0.2.0`：optional deps（hf/gguf/onnx/aetherflow）+ README 四节
 
 ## 7. 对拍门槛（验收标准）
 
@@ -371,3 +391,15 @@ onnxruntime）。本机仍无 CUDA，CUDA 路径测试需 `skipif`。
   - 新增 `tests/test_optimizations.py` 5 条（默认/`use_memory` 下 step 与
     forward 一致、compile 抛错回退 + warning、默认不编译、bench 冒烟）。
     全量 105 passed, 4 skipped。
+- 2026-11-21：**M7 发布收尾（0.2.0）** ——
+  - `pyproject.toml`：版本 `0.1.0` → `0.2.0`；新增 optional deps
+    `hf`（safetensors）、`gguf`（空，纯 Python 解析）、`onnx`（onnx>=1.15）、
+    `aetherflow`（aetherflow>=0.1）。
+  - README 重写四节：「支持的模型与权重格式」（Helix `.pt` / 自描述目录、
+    Llama HF 目录 / GGUF Q4_0·Q4_K·Q8_0 / ONNX 权重源）、「执行后端与量化」
+    矩阵（torch / AetherFlow / C，及 int8/int4/fp16 的适用边界）、「性能基准」
+    （bench 内存口径 + `CLOUMI_COMPILE` / 连续批处理 / HLM 步进优化）、
+    安装 extras 与测试计数（109 项：105 通过、4 跳过）。
+  - 本里程碑只改文档与包元数据，不动推理代码；M1–M7 每个里程碑单独提交。
+- 下一步（可选）：PagedKVCache 真正接入 attention、Helix 附属结构的图后端覆盖、
+  CUDA 真机跑 `scripts/verify_aetherflow_cuda.py` 与 `CLOUMI_COMPILE=1` 基准。
