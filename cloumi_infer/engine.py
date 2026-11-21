@@ -11,6 +11,7 @@ from typing import Iterator, Optional
 
 import torch
 
+from .compile_support import maybe_compile
 from .decode import early_rise_stream, silent_dash_stream
 from .model_base import prefill_logits
 from .sampling import EOS, PAD, SOS, Sampler, SamplingConfig
@@ -34,10 +35,12 @@ class GenerationResult:
 class Session:
     """一次对话的状态：每层 SSM 状态 + 窗口 KV（由模型 create_cache 建立）。"""
 
-    def __init__(self, model, device, batch: int = 1):
+    def __init__(self, model, device, batch: int = 1, step_fn=None):
         self.model = model
         self.device = device
         self.batch = int(batch)
+        # 可选：编译后的单 token step（torch.compile）；None 时直接用 model.step
+        self.step_fn = step_fn
         self.caches = model.create_cache(batch=self.batch, device=device)
         self.pos = 0
 
@@ -50,6 +53,8 @@ class Session:
         if tok.dim() == 0:
             tok = tok.unsqueeze(0)
         self.pos += tok.shape[0]
+        if self.step_fn is not None:
+            return self.step_fn(tok, self.caches)
         return self.model.step(tok, self.caches)
 
 
@@ -77,6 +82,8 @@ class InferenceEngine:
         if draft is not None:
             draft.eval()
         self.model.eval()
+        # 可选 torch.compile（CLOUMI_COMPILE=1 才生效，默认原样返回）
+        self._step_fn = maybe_compile(model.step)
         # 最近一次 generate_batch 的调度统计（批大小 / 抢占 / 串行回退）
         self.last_batch_stats: dict = {}
 
@@ -89,7 +96,9 @@ class InferenceEngine:
         return self.vocab.decode(list(ids))
 
     def new_session(self, batch: int = 1) -> Session:
-        return Session(self.model, self.device, batch=batch)
+        # getattr 兜底：外部若绕过 __init__（如测试里的轻量替身）也能正常建会话
+        return Session(self.model, self.device, batch=batch,
+                       step_fn=getattr(self, "_step_fn", None))
 
     def prefill(self, session: Session, ids: list[int]) -> torch.Tensor:
         """喂入 [SOS] + ids，返回最后一个位置的 logits [V]。

@@ -351,3 +351,23 @@ onnxruntime）。本机仍无 CUDA，CUDA 路径测试需 `skipif`。
   - 新增 `tests/test_lowbit.py` 8 条（int8/int4 误差界、奇数 in_features
     补齐、skip 词表两端、Llama 端到端 <5e-2、反量化还原、fp16 [CUDA skip]、
     aether int8 对拍）。全量 100 passed, 4 skipped。
+- 2026-11-21：**M6 HLM 推理优化（只省开销，不改数学）** ——
+  - `HelixBlock.step`：`memory/msm` 未启用时不再 `+0`（`acc = y_global+y_local`
+    后按需累加）；末尾 `out.add_(res)` 原地加残差，省一次 `[B,embed]` 分配。
+    `out` 必须是本步新建张量（乘法/门控结果），不能对输入别名原地加。
+  - `compile_support.py`：`maybe_compile(fn, mode="reduce-overhead")`，
+    **`CLOUMI_COMPILE=1` 才启用**，拿不到 `torch.compile` 或包装失败时
+    `warnings.warn` 回退 eager。`InferenceEngine.__init__` 生成 `_step_fn`，
+    `Session.step` 优先用它（`step_fn=None` 时等价 `model.step`）。
+    torch.compile 是惰性的，真正编译错误可能在首次调用才抛，此开关只保证
+    「脚手架失败可回退」。CPU 上常因动态 shape 反复重编译，默认关闭。
+  - `ssm_fused.has_cuda_fastpath()` / `window_attn_fused.has_cuda_fastpath()`：
+    只探测 `torch.cuda.is_available()` + `csrc/*.hip` 是否存在，**不触发 JIT**，
+    首次结果缓存。CUDA 上不可用时 HelixSSM 回退分块 scan、窗口注意力回退
+    unfold 版（数学等价）；CPU 的 `ssm_fused.cpp` 路径保持不变。
+  - 坑：`HelixBlock.step` 一直无条件计算 SSM 与窗口通路（不读 `use_ssm/
+    use_window` 开关），因此 `use_ssm=False` 时 step 与 forward 本就不一致；
+    不要拿这种配置做「step==forward」对拍，属既有语义而非本次优化引入。
+  - 新增 `tests/test_optimizations.py` 5 条（默认/`use_memory` 下 step 与
+    forward 一致、compile 抛错回退 + warning、默认不编译、bench 冒烟）。
+    全量 105 passed, 4 skipped。

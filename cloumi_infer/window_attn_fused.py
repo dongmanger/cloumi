@@ -16,6 +16,23 @@ _CSRC = os.path.join(os.path.dirname(os.path.dirname(_HERE)), "csrc")
 
 _gpu_ext = None
 _fn = None
+_cuda_fastpath = None
+
+
+def has_cuda_fastpath() -> bool:
+    """HIP 窗口注意力算子是否可用（只探测，不触发 JIT 编译）。
+
+    条件：CUDA 可用且 csrc/window_attn_gpu.hip 存在。不可用时
+    HelixBlock._window_attn 回退 unfold 版（数学等价）。
+    """
+    global _cuda_fastpath
+    if _cuda_fastpath is None:
+        try:
+            _cuda_fastpath = bool(B.torch.cuda.is_available()
+                                  and os.path.isfile(os.path.join(_CSRC, "window_attn_gpu.hip")))
+        except Exception:
+            _cuda_fastpath = False
+    return _cuda_fastpath
 
 
 def _get_ext():

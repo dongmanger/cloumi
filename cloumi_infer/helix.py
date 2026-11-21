@@ -31,7 +31,8 @@ import warnings
 from . import backend as B
 from .msm import MSM
 from .neuromod import NeuromodScale, token_novelty
-from .ssm_fused import ssm_fused
+from .ssm_fused import has_cuda_fastpath as ssm_cuda_fastpath, ssm_fused
+from .window_attn_fused import has_cuda_fastpath as window_cuda_fastpath
 from .window_attn_fused import window_attn_fused
 
 
@@ -353,7 +354,10 @@ class HelixSSM(B.nn.Module):
         # 融合算子（串行递归 forward + BPTT backward）：不材料化 [B,T,D,N]，
         # 训练/推理同构。GPU 实现序列上限 MAX_T=128（训练 max_seq=32 足够），
         # 超出或非 float32 时回退到分块 scan。
-        if self.use_fused and x.dtype == B.torch.float32 and T <= 128:
+        # CUDA 上先确认 GPU 融合算子可用（csrc/ssm_gpu.hip 存在），避免 JIT 失败；
+        # CPU 走 csrc/ssm_fused.cpp，不受影响。
+        if (self.use_fused and x.dtype == B.torch.float32 and T <= 128
+                and (not x.is_cuda or ssm_cuda_fastpath())):
             return ssm_fused(x, Bv, Cv, dt, a, self.D)
         # 训练时用 recomputation（activation checkpointing）：forward 不存储 [B,T,D,N]
         # 中间态（显存大头），backward 重算。这是 Mamba 官方省显存技巧（Mamba 论文 §3.3.2），
@@ -774,8 +778,8 @@ class HelixBlock(B.nn.Module):
             k = _apply_rotary(k, cos, sin)
         W = self.window
         # 融合窗口注意力（HIP）：不物化 k_band/v_band，O(T·W)。条件不满足时回退 unfold。
-        if (self.fuse_window and x.is_cuda and x.dtype == B.torch.float32
-                and hd <= 128 and W <= 64):
+        if (self.fuse_window and x.is_cuda and window_cuda_fastpath()
+                and x.dtype == B.torch.float32 and hd <= 128 and W <= 64):
             out = window_attn_fused(q, k, v, W, hd ** -0.5)   # [B,H,T,hd]
             return out.transpose(1, 2).reshape(B_, T, D)
         # SwiftWindow：构造带状 K/V，scores 为 [B,H,T,W]（O(T·W)，非 O(T²)）
@@ -898,15 +902,15 @@ class HelixBlock(B.nn.Module):
             x_in, z = xz.chunk(2, dim=-1)            # 各 [B, d_inner]
         y_global, h_new = self.ssm.step(x_in, cache["ssm"])
         y_local, k_new, v_new = self._window_attn_step(x_in, cache["k"], cache["v"], cache["pos"])
+        # 记忆通路未启用时不做 +0：省掉每一步两次广播加法（解码热路径）。
+        acc = y_global + y_local
         if self.memory is not None:
             y_mem, cache = self.memory.step(x_in, cache)   # 显式记忆召回（B 方案）
-        else:
-            y_mem = 0
+            acc = acc + y_mem
         if self.msm is not None:
             y_msm, cache = self.msm.step(x_in, cache)      # 哈希分块记忆（MSM，ACh 调写入）
-        else:
-            y_msm = 0
-        out = (y_global + y_local + y_mem + y_msm) * B.F.silu(z)
+            acc = acc + y_msm
+        out = acc * B.F.silu(z)
         if self.use_route_gate:
             out = out * self.route_gate(x)           # x: [B,embed] -> [B,1]
         if self.use_moe:
@@ -942,7 +946,8 @@ class HelixBlock(B.nn.Module):
         cache["k"] = k_new
         cache["v"] = v_new
         cache["pos"] += 1
-        return res + out, cache
+        # out 是新建张量，原地加残差可省一次 [B,embed] 分配（解码热路径）。
+        return out.add_(res), cache
 
 
 class HelixLM(B.nn.Module):
