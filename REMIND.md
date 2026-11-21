@@ -176,15 +176,18 @@ loaded = load_model(path, vocab_path=None, device="cpu")# -> LoadedModel(model, 
     若写成常量会依赖构图 API 的常量语义；这里把 `one` 作为标量输入喂入，
     数值稳定且不依赖算子实现细节。
 31. **图后端只支持主骨干 + 纯线性附属结构**：`qkv_rank>0`、`use_mla`、GQA、
-    有无 RoPE 都已对拍通过；`memory / msm / moe / pfc / hadamard / route_gate /
-    rwkv_cm / neuromod / engram / shared_layers / delta / frozen_state` 会
-    在 `AetherCausalLM` 构造时显式 `NotImplementedError`，避免「能跑但结果悄悄错」。
+    有无 RoPE、`hadamard / route_gate / rwkv_cm` 都已对拍通过；`memory / msm /
+    moe / pfc / neuromod / engram / shared_layers / delta / frozen_state` 会在
+    `AetherCausalLM` 构造时显式 `NotImplementedError`，避免「能跑但结果悄悄错」。
+    Hadamard 的 1/D 归一化预先乘进可学习对角 `d`（图里只做蝶形加减，无标量除法）。
 32. **`AetherCausalLM` 必须实现 `eval()` / `train()` 代理**：引擎构造时会调用
     `model.eval()`，只包 forward/step 会直接 AttributeError。
 33. **CUDA 路径本机不可测**：`tests/test_aether_cuda.py` 在无 `torch.cuda` /
     构造不出 `CudaBackend` 时显式 skip；真机校验用
     `python scripts/verify_aetherflow_cuda.py`（`fallback=False`，失败报具体原因，
     打印 Llama/Helix 与参考后端逐位比较的最大误差）。容差 5e-3（f32）。
+    无 GPU 时用 `--cpu-only`（图 vs 裸 torch 模型，容差 1e-4），`--structures`
+    可选 baseline/hadamard/route_gate/rwkv_cm。
 34. **CLI `--backend` 默认 `torch`**：显式 `aether` 时找不到 aetherflow 或结构不支持
     都直接报错；`auto` 才在缺失时回退 torch 并打印提示。不静默切换执行路径。
 35. **aetherflow 是源码目录，不是 pip 安装包**：`cloumi_infer/aether/import_af()`
@@ -465,5 +468,27 @@ onnxruntime）。本机仍无 CUDA，CUDA 路径测试需 `skipif`。
   - 新增 `tests/test_optimizations.py` 4 条：prefill 与 step 的 logits/cache 对拍、
     prefill 后继续 step、跨块分块 prefill（总长 > window）、有状态模块回退。
     全量 111 passed, 4 skipped。
-- 下一步（可选）：PagedKVCache 真正接入 attention、Helix 附属结构的图后端覆盖、
-  CUDA 真机跑 `scripts/verify_aetherflow_cuda.py` 与 `CLOUMI_COMPILE=1` 基准。
+- 2026-11-21（后续四项，均已提交）：
+  1) **分页 KV 接入推理路径**：`PagedCacheList` 把 `PagedKVCache` 包装成模型
+     cache，每步按 block_table gather 成 `[B,H,L,hd]`；模型在 `paged=True` 的
+     cache 上只上报本次新增 KV（`new_k/new_v`），由调度器 `flush` 落池，KV 不再
+     保留连续副本。`PagedKVCache.append_many` 一次写多层；**`[H,T,hd]` 必须
+     permute 而非 reshape**（S>1 时 reshape 会按内存序错位，这是本轮踩过的坑）。
+     分页池按 rid 分配，无法批内拼装 → 自动强制串行；`generate_batch(paged=True)`。
+     实测与连续 KV 逐位一致（max|Δ|=0）。
+  2) **Qwen3 / Mistral 支持**：`LlamaConfig.qk_norm`（RoPE 前 per-head RMSNorm，
+     hf_loader 按 `self_attn.q_norm/k_norm` 是否存在自动开启）与
+     `sliding_window`（mask 加下界 `pos-W+1`）。AetherFlow 图后端对这两项显式
+     拒绝（请用 torch 后端）。实测 Qwen3-0.6B fp32：prefill/step/full 一致
+     （2.5e-5），端到端 7.7 tok/s，中文输出正常。
+  3) **图后端附属结构**：`hadamard / route_gate / rwkv_cm` 现已支持，用蝶形
+     reshape+加减实现 Walsh-Hadamard；对拍误差 ≤1.1e-7。其余附属结构仍拒绝。
+  4) **验证脚本**：`scripts/verify_aetherflow_cuda.py` 增加 `--cpu-only`
+     （ReferenceBackend 图 vs 裸 torch 模型自检）与 `--structures`
+     （baseline/hadamard/route_gate/rwkv_cm）。本机 `--cpu-only` 全 PASS。
+- 当前剩余（**本机不可验证**）：
+  - CUDA 真机跑 `python scripts/verify_aetherflow_cuda.py`（脚本已就绪）；
+  - `CLOUMI_COMPILE=1` 基准需带 inductor 的环境；
+  - Helix 的 `memory / msm / moe / pfc / neuromod / engram / shared_layers /
+    delta / frozen_state` 在图后端仍显式拒绝。
+- 当前测试基线：**120 passed, 4 skipped**。

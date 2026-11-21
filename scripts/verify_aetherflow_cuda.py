@@ -2,21 +2,27 @@
 
 用法（在 CloumiInfer 根目录）：
 
-    python scripts/verify_aetherflow_cuda.py
+    python scripts/verify_aetherflow_cuda.py                 # 真机：CUDA vs 参考实现
+    python scripts/verify_aetherflow_cuda.py --cpu-only      # 无 GPU：图 vs torch 模型
+    python scripts/verify_aetherflow_cuda.py --structures hadamard,route_gate
 
-脚本自检三件事：
+脚本自检：
 
 1. 环境探测：torch 是否看得到 CUDA、cupy 是否安装、aetherflow 是否可导入、
    已注册后端有哪些；
 2. 构造 ``CudaBackend``（``fallback=False``，失败直接报原因，不静默退回 CPU）；
-3. 用小 Llama 与 Helix 各跑 4 步增量解码，与 ``ReferenceBackend`` 逐位比较
-   logits 与每层 cache，打印最大绝对误差。
+3. 用小 Llama 与 Helix（含 hadamard / route_gate / rwkv_cm 附属结构）各跑
+   4 步增量解码，与参考实现逐位比较 logits 与每层 cache，打印最大绝对误差。
+
+``--cpu-only`` 不依赖 GPU：用 ``ReferenceBackend`` 跑同一张图，再与裸 torch
+模型的 step 对拍，用来在没有显卡的机器上验证「图构建 + 脚本本身」是否正常。
 
 退出码 0 表示全部通过；1 表示环境或数值校验失败。
 """
 
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 
@@ -33,6 +39,16 @@ from cloumi_infer.llama import LlamaConfig, LlamaLM
 # GPU 与 numpy 参考实现不是同一套指令，4 步递推内 5e-3 足够严格。
 _ATOL = 5e-3
 _RTOL = 5e-3
+# CPU 上用 numpy 参考图 vs torch 模型，误差应更小
+_ATOL_CPU = 1e-4
+
+# Helix 附属结构组合（图后端已覆盖的三种纯线性模块）
+_HELIX_CASES = {
+    "baseline": {},
+    "hadamard": {"use_hadamard": True},
+    "route_gate": {"use_route_gate": True},
+    "rwkv_cm": {"use_rwkv_cm": True},
+}
 
 
 def _probe(af) -> bool:
@@ -79,9 +95,9 @@ def _llama():
     return model
 
 
-def _helix():
+def _helix(**kw):
     torch.manual_seed(0)
-    model = HelixLM(
+    args = dict(
         vocab_size=32,
         embed=16,
         num_layers=2,
@@ -96,8 +112,20 @@ def _helix():
         kv_heads=2,
         use_rope=True,
     )
+    args.update(kw)
+    model = HelixLM(**args)
     model.eval()
     return model
+
+
+def _torch_rollout(model, tokens):
+    """裸 torch 模型逐 token 解码，作为 --cpu-only 的参考实现。"""
+    caches = model.create_cache(batch=1)
+    logits = []
+    with torch.no_grad():
+        for tok in tokens:
+            logits.append(model.step(torch.tensor([tok]), caches).numpy())
+    return np.stack(logits), caches
 
 
 def _rollout(wrapper, backend, tokens):
@@ -110,18 +138,21 @@ def _rollout(wrapper, backend, tokens):
     return np.stack(logits), caches
 
 
-def _verify_one(af, cuda_backend, title, wrapper, tokens):
+def _verify_one(af, backend, title, wrapper, tokens, torch_model=None, atol=_ATOL):
     print("-" * 62)
     print(title)
     print("-" * 62)
-    ref_logits, ref_caches = _rollout(wrapper, af.ReferenceBackend(), tokens)
-    got_logits, got_caches = _rollout(wrapper, cuda_backend, tokens)
+    if torch_model is None:
+        ref_logits, ref_caches = _rollout(wrapper, af.ReferenceBackend(), tokens)
+    else:
+        ref_logits, ref_caches = _torch_rollout(torch_model, tokens)
+    got_logits, got_caches = _rollout(wrapper, backend, tokens)
 
     err = float(np.max(np.abs(got_logits - ref_logits)))
     print("logits 最大绝对误差: %.3e" % err)
-    ok = err <= _ATOL
+    ok = err <= atol
     if not ok:
-        print("  [FAIL] logits 超出容差 %.1e" % _ATOL)
+        print("  [FAIL] logits 超出容差 %.1e" % atol)
 
     for i, (want, got) in enumerate(zip(ref_caches, got_caches)):
         for key in want:
@@ -133,7 +164,7 @@ def _verify_one(af, cuda_backend, title, wrapper, tokens):
                     ok = False
                 continue
             diff = float(np.max(np.abs(np.asarray(got[key]) - np.asarray(want[key]))))
-            if diff > _ATOL:
+            if diff > atol:
                 print("  [FAIL] layer %d cache %s 误差 %.3e" % (i, key, diff))
                 ok = False
     print("结果: %s" % ("PASS" if ok else "FAIL"))
@@ -141,12 +172,53 @@ def _verify_one(af, cuda_backend, title, wrapper, tokens):
     return ok
 
 
-def main() -> int:
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="验证 AetherFlow 图后端数值一致性")
+    parser.add_argument("--cpu-only", action="store_true",
+                        help="无 GPU：用 ReferenceBackend vs torch 模型自检")
+    parser.add_argument("--structures", default="all",
+                        help="Helix 附属结构，逗号分隔：all / baseline / "
+                             "hadamard / route_gate / rwkv_cm")
+    args = parser.parse_args(argv)
+
     try:
         af = import_af()
     except ImportError as exc:
         print("[error] %s" % exc)
         return 1
+
+    if args.structures == "all":
+        cases = dict(_HELIX_CASES)
+    else:
+        names = [n.strip() for n in args.structures.split(",") if n.strip()]
+        unknown = [n for n in names if n not in _HELIX_CASES]
+        if unknown:
+            print("[error] 未知结构: %s（可选: %s）"
+                  % ("、".join(unknown), "、".join(_HELIX_CASES)))
+            return 1
+        cases = {n: _HELIX_CASES[n] for n in names}
+
+    tokens = [3, 7, 11, 5]
+    ok = True
+
+    if args.cpu_only:
+        print("=" * 62)
+        print("CPU 自检：ReferenceBackend 图 vs 裸 torch 模型")
+        print("=" * 62)
+        print()
+        llama = _llama()
+        ok &= _verify_one(af, af.ReferenceBackend(), "Llama 图 vs torch",
+                          AetherCausalLM(llama), tokens,
+                          torch_model=llama, atol=_ATOL_CPU)
+        for name, kw in cases.items():
+            model = _helix(**kw)
+            ok &= _verify_one(af, af.ReferenceBackend(), "Helix[%s] 图 vs torch" % name,
+                              AetherCausalLM(model), tokens,
+                              torch_model=model, atol=_ATOL_CPU)
+        print("=" * 62)
+        print("总体结果:", "PASS" if ok else "FAIL")
+        print("=" * 62)
+        return 0 if ok else 1
 
     if not _probe(af):
         print("[error] torch 看不到 CUDA 设备：请检查驱动与 CUDA 版 torch")
@@ -162,13 +234,12 @@ def main() -> int:
     print("CUDA 后端已就绪：name=%r" % cuda_backend.name)
     print()
 
-    tokens = [3, 7, 11, 5]
-    ok = True
     try:
         ok &= _verify_one(af, cuda_backend, "Llama 增量解码对拍",
                           AetherCausalLM(_llama()), tokens)
-        ok &= _verify_one(af, cuda_backend, "Helix 增量解码对拍",
-                          AetherCausalLM(_helix()), tokens)
+        for name, kw in cases.items():
+            ok &= _verify_one(af, cuda_backend, "Helix[%s] 增量解码对拍" % name,
+                              AetherCausalLM(_helix(**kw)), tokens)
     except af.BackendCapabilityError as exc:
         print("[FAIL] CUDA 后端能力面不覆盖该图：%s" % exc)
         return 1

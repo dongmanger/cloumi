@@ -125,9 +125,12 @@ cfg = runner.constrained_cfg(SamplingConfig(temperature=0), extra_ids=[...])
 |---|---|---|
 | Helix（自研） | `.pt` ckpt | Nucleus 训练产出，词表在同目录 `*.vocab.json` |
 | Helix | 自描述目录 | `config.json`（`format: cloumi-infer/1`、超参、权重文件名、`signature`）+ `model.pt` / `model.safetensors` + `tokenizer.json` |
-| Llama（HF 架构） | HF 目录 | `config.json` + `*.safetensors`；支持 GQA、RoPE、`tie_word_embeddings` |
+| Llama（HF 架构） | HF 目录 | `config.json` + `*.safetensors`；支持 GQA、RoPE、`tie_word_embeddings`、attention bias、**Qwen3 per-head qk_norm**、**Qwen2/Mistral 滑动窗口** |
 | Llama | GGUF（`.gguf`） | 纯 Python 解析，支持 **Q4_0 / Q4_K / Q8_0**；其它量化类型显式报错 |
 | Llama | ONNX（`.onnx`） | **只作权重源**（读取 initializer），不执行 onnxruntime 图；需要 `onnx` |
+
+已验证的 HF 架构：Llama 2/3、Qwen2、Qwen2.5、Qwen3（`self_attn.q_norm/k_norm`
+自动识别）、Mistral（`sliding_window` 生效）。
 
 ```python
 from cloumi_infer import load_model
@@ -242,6 +245,7 @@ CPU 无统一分配器统计，峰值来自 `tracemalloc`（只覆盖 Python 侧
 |---|---|---|
 | `CLOUMI_COMPILE=1` | 对 `model.step` 调 `torch.compile(mode="reduce-overhead")`；失败自动回退 eager 并 warning | CUDA 解码收益明显；CPU 易反复重编译 |
 | `serve --batch-mode batched --max-batch N` | 连续批处理，多条请求共用一次前向 | Llama 真批；Helix 的 SSM 状态带标量 pos，自动串行（`last_batch_stats["serial"]`） |
+| `generate_batch(..., paged=True)` | KV 存进分页块池（`PagedKVCache`），容量可精确核算；每步 gather 成连续视图 | 长上下文 / 需要块级回收；强制串行，CPU 上比连续 KV 慢 |
 | `--quant int8/int4` | 仅权重量化，降低常驻内存与读带宽 | 见上节限制；不减少计算量 |
 
 Helix 单 token 步进本身也做了零开销处理：记忆通路未启用时不累加 0，残差用
@@ -267,6 +271,7 @@ python -m pytest tests -q
 ```
 
 覆盖：增量 vs 全量前向 `max|Δ| < 1e-5`、采样器行为、EOS/UNK 引擎路径、CLI、OpenAI 服务
-（含 SSE 一致性、并发 429）、权重互转、HF/GGUF/ONNX 加载、AetherFlow 与 torch 对拍、
-连续批处理一致性、INT8/INT4 量化误差、HLM 步进优化回归、C 导出与部署校验。
-当前共 109 项：105 通过，4 项需 CUDA / 可选依赖而跳过。
+（含 SSE 一致性、并发 429）、权重互转、HF/GGUF/ONNX 加载、AetherFlow 与 torch 对拍
+（含 Helix hadamard/route_gate/rwkv_cm）、并行 prefill 与分页 KV 一致性、INT8/INT4
+量化误差、HLM 步进优化回归、C 导出与部署校验。
+当前共 124 项：120 通过，4 项需 CUDA / 可选依赖而跳过。
