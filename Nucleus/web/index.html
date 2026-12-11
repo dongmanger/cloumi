@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Cloumi 对话调试台</title>
+<style>
+  :root {
+    --bg: #f5f6f7;
+    --card: #ffffff;
+    --border: #e5e7eb;
+    --text: #1f2937;
+    --muted: #6b7280;
+    --accent: #3b82f6;
+    --hover: #eef0f2;
+    --user-bubble: #e8eef7;
+    --debug-bg: #fafbfc;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+  }
+
+  header {
+    padding: 14px 20px;
+    background: var(--card);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+  header h1 { font-size: 16px; font-weight: 600; }
+  header .sub { font-size: 12px; color: var(--muted); }
+
+  main {
+    flex: 1;
+    overflow-y: auto;
+    padding: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    scroll-behavior: smooth;
+  }
+
+  .msg { max-width: 72%; display: flex; flex-direction: column; }
+  .msg.user { align-self: flex-end; align-items: flex-end; }
+  .msg.bot  { align-self: flex-start; align-items: flex-start; }
+
+  .bubble {
+    padding: 10px 14px;
+    border-radius: 12px;
+    font-size: 14px;
+    line-height: 1.6;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .msg.user .bubble { background: var(--user-bubble); }
+  .msg.bot  .bubble { background: var(--card); border: 1px solid var(--border); }
+
+  .debug-panel {
+    margin-top: 8px;
+    width: 100%;
+    background: var(--debug-bg);
+    border: 1px dashed var(--border);
+    border-radius: 10px;
+    padding: 12px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .debug-panel .badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    background: var(--hover);
+    color: var(--text);
+    margin-bottom: 8px;
+  }
+  .debug-panel .badge.arith { background: #e7f5ea; color: #1a7f37; }
+  .debug-panel .meta { margin-bottom: 8px; }
+  .debug-panel table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  .debug-panel th, .debug-panel td {
+    text-align: left;
+    padding: 4px 6px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  .debug-panel th { color: var(--text); font-weight: 600; }
+  .debug-panel td.char { font-size: 14px; font-weight: 600; color: var(--text); }
+  .debug-panel .top5 { color: var(--muted); }
+
+  footer {
+    flex-shrink: 0;
+    padding: 12px 16px;
+    background: var(--card);
+    border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  #input {
+    flex: 1;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 14px;
+    font-size: 14px;
+    font-family: inherit;
+    resize: none;
+    height: 44px;
+    outline: none;
+    transition: border-color .15s;
+  }
+  #input:focus { border-color: var(--accent); }
+  button#send {
+    border: none;
+    background: var(--accent);
+    color: #fff;
+    padding: 0 20px;
+    height: 44px;
+    border-radius: 10px;
+    font-size: 14px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  button#send:hover { opacity: .88; }
+  button#send:disabled { opacity: .5; cursor: not-allowed; }
+
+  .toggle-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    color: var(--muted);
+    flex-shrink: 0;
+    cursor: pointer;
+    user-select: none;
+  }
+  .toggle-wrap input { display: none; }
+  .toggle-track {
+    width: 36px;
+    height: 20px;
+    border-radius: 999px;
+    background: var(--border);
+    position: relative;
+    transition: background .15s;
+  }
+  .toggle-track::after {
+    content: "";
+    position: absolute;
+    top: 2px; left: 2px;
+    width: 16px; height: 16px;
+    border-radius: 50%;
+    background: #fff;
+    transition: transform .15s;
+  }
+  .toggle-wrap input:checked + .toggle-track { background: var(--accent); }
+  .toggle-wrap input:checked + .toggle-track::after { transform: translateX(16px); }
+</style>
+</head>
+<body>
+  <header>
+    <h1>Cloumi 对话调试台</h1>
+    <span class="sub">esp32_helix_v4_kd · min-p 解码</span>
+  </header>
+
+  <main id="chat"></main>
+
+  <footer>
+    <textarea id="input" placeholder="输入问题，回车发送（Shift+Enter 换行）"></textarea>
+    <label class="toggle-wrap">
+      <input type="checkbox" id="debugToggle">
+      <span class="toggle-track"></span>
+      <span>调试输出</span>
+    </label>
+    <button id="send">发送</button>
+  </footer>
+
+  <script>
+    const chatBox = document.getElementById('chat');
+    const input = document.getElementById('input');
+    const sendBtn = document.getElementById('send');
+    const debugToggle = document.getElementById('debugToggle');
+
+    function scrollBottom() {
+      chatBox.scrollTop = chatBox.scrollHeight;
+    }
+
+    function addMessage(role, text, debug, showDebug) {
+      const msg = document.createElement('div');
+      msg.className = 'msg ' + role;
+
+      const bubble = document.createElement('div');
+      bubble.className = 'bubble';
+      bubble.textContent = text;
+      msg.appendChild(bubble);
+
+      if (role === 'bot' && debug && showDebug) {
+        msg.appendChild(renderDebug(debug));
+      }
+
+      chatBox.appendChild(msg);
+      scrollBottom();
+    }
+
+    function renderDebug(debug) {
+      const panel = document.createElement('div');
+      panel.className = 'debug-panel';
+
+      if (debug.source === 'arith') {
+        const badge = document.createElement('span');
+        badge.className = 'badge arith';
+        badge.textContent = '算术规则兜底（未走模型）';
+        panel.appendChild(badge);
+        const meta = document.createElement('div');
+        meta.className = 'meta';
+        meta.textContent = '耗时 ' + debug.elapsed_ms + ' ms';
+        panel.appendChild(meta);
+        return panel;
+      }
+
+      const badge = document.createElement('span');
+      badge.className = 'badge';
+      badge.textContent = '模型生成';
+      panel.appendChild(badge);
+
+      const p = debug.params || {};
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      meta.textContent =
+        '耗时 ' + debug.elapsed_ms + ' ms · 温度 ' + p.temperature +
+        ' · min_p ' + p.min_p + ' · rep_penalty ' + p.rep_penalty +
+        ' · 步数 ' + (debug.steps ? debug.steps.length : 0);
+      panel.appendChild(meta);
+
+      const steps = debug.steps || [];
+      if (steps.length) {
+        const table = document.createElement('table');
+        const thead = document.createElement('thead');
+        thead.innerHTML =
+          '<tr><th>#</th><th>字符</th><th>概率</th><th>模式</th><th>Top-5 候选</th></tr>';
+        table.appendChild(thead);
+        const tbody = document.createElement('tbody');
+        for (const s of steps) {
+          const tr = document.createElement('tr');
+          const top5 = (s.top5 || []).map(t => t[0] + ':' + t[1]).join('  ');
+          tr.innerHTML =
+            '<td>' + s.pos + '</td>' +
+            '<td class="char">' + escapeHtml(s.char) + '</td>' +
+            '<td>' + s.prob + '</td>' +
+            '<td>' + (s.mode === 'greedy' ? '贪心' : 'min-p') +
+                (s.threshold != null ? '(' + s.threshold + ')' : '') + '</td>' +
+            '<td class="top5">' + escapeHtml(top5) + '</td>';
+          tbody.appendChild(tr);
+        }
+        table.appendChild(tbody);
+        panel.appendChild(table);
+      }
+      return panel;
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"]/g, c => (
+        { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]
+      ));
+    }
+
+    async function send() {
+      const prompt = input.value.trim();
+      if (!prompt) return;
+      input.value = '';
+      input.style.height = '44px';
+      const debug = debugToggle.checked;
+
+      addMessage('user', prompt);
+      sendBtn.disabled = true;
+
+      try {
+        const res = await fetch('/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt, debug })
+        });
+        const data = await res.json();
+        if (data.error) {
+          addMessage('bot', '错误：' + data.error, null, false);
+        } else {
+          addMessage('bot', data.answer, data.debug, debug);
+        }
+      } catch (e) {
+        addMessage('bot', '请求失败：' + e.message, null, false);
+      } finally {
+        sendBtn.disabled = false;
+        input.focus();
+      }
+    }
+
+    sendBtn.addEventListener('click', send);
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        send();
+      }
+    });
+
+    // 欢迎语
+    addMessage('bot', '你好，我是 Cloumi。输入问题开始对话，勾选「调试输出」可查看 token 级解码过程。');
+  </script>
+</body>
+</html>
