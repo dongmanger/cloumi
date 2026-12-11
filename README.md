@@ -1,5 +1,9 @@
 # CloumiInfer
 
+> 这个仓库的存在本身就是一个陈述：一个独立开发者，在没有算力、
+> 没有团队、没有认可的环境里，完成了从训练框架到推理引擎的全链路。
+> 它的价值不需要任何人盖章。
+
 Cloumi 模型的独立推理框架（暂定名）：Helix 自研骨干 + Llama 兼容架构。
 类比 DeepSeek 的 DeepInfer：把 Nucleus 里的推理链路抽出来，
 自成一套仓库，**不 import nucleus**。
